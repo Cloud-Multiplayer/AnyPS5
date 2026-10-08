@@ -4,6 +4,8 @@
 #include "RdnaDecoder/RdnaProgram.hpp"
 #include "Recompiler.hpp"
 #include <algorithm>
+#include <cstdio>
+#include <cstdlib>
 #include <map>
 #include <set>
 #include <stdexcept>
@@ -28,7 +30,23 @@ inline void ValidateFixedFunctionInterpolation(const RdnaProgram& decoded,
         if (input == PixelInput::PerspectiveCenter || input == PixelInput::LinearCenter) centers.insert(base);
     }
     std::uint32_t pc = 0;
-    const auto fail = [&] { throw std::runtime_error("fixed-function interpolation requires unmodified center I/J pairs and complete P1/P2 sequences in an unconditional entry block (pc=" + std::to_string(pc) + ")"); };
+    const auto failAt = [&](int rule) {
+        if (std::getenv("APS5_TRACE_FFI") != nullptr) {
+            std::fprintf(stderr, "[ffi] rule line %d at pc=%u; blocks=%zu instructions=%zu inputNum=%u live:", rule, pc, cfg.blocks.size(), decoded.instructions.size(), pixel.inputNum);
+            for (const auto reg : live) std::fprintf(stderr, " v%u", reg);
+            std::fprintf(stderr, " centers:");
+            for (const auto reg : centers) std::fprintf(stderr, " v%u", reg);
+            std::fprintf(stderr, "\n");
+            for (std::size_t n = 0; n < decoded.instructions.size() && n < 48; ++n) {
+                const auto& i = decoded.instructions[n];
+                std::fprintf(stderr, "[ffi]   pc=%-4u op=%-4d fam=%-2d dst=%d:%u src0=%d:%u/%u src1=%d:%u/%u src2=%d:%u/%u\n", i.programCounter, static_cast<int>(i.op), static_cast<int>(i.family),
+                             static_cast<int>(i.destination.kind), i.destination.reg, static_cast<int>(i.source0.kind), i.source0.reg, i.source0.value,
+                             static_cast<int>(i.source1.kind), i.source1.reg, i.source1.value, static_cast<int>(i.source2.kind), i.source2.reg, i.source2.value);
+            }
+        }
+        throw std::runtime_error("fixed-function interpolation requires unmodified center I/J pairs and complete P1/P2 sequences in an unconditional entry block (pc=" + std::to_string(pc) + ")");
+    };
+#define fail() failAt(__LINE__)
     const bool hasInterpolation = std::any_of(decoded.instructions.begin(), decoded.instructions.end(), [](const auto& i) {
         return i.op == RdnaOpcode::VInterpP1F32 || i.op == RdnaOpcode::VInterpP2F32 || i.op == RdnaOpcode::VInterpMovF32;
     });
@@ -82,23 +100,50 @@ inline void ValidateFixedFunctionInterpolation(const RdnaProgram& decoded,
         };
         if ((!pending.empty() || (vectorWritten && !live.empty())) &&
             (writesExec(i.destination) || writesExec(i.destination2))) fail();
-        // Independent vector ALU may be scheduled between P1 and P2. Require
-        // explicit vector results and reject reads/writes of all partials.
-        // Memory, compares, control flow and implicit/unknown effects reject.
+        // The compiler schedules unrelated work between a P1 and its P2. The lowering makes P1 a no-op and
+        // P2 the whole interpolated attribute, so the only state that differs from the original between the
+        // two is the partial register: an instruction is harmless exactly when it neither reads nor writes
+        // a partial, stays in this block and leaves EXEC alone (checked above). That holds for
+        // - vector ALU with an explicit vector result, and compares into VCC or a scalar register;
+        // - scalar instructions, which cannot address vector registers, and the wait/no-op markers;
+        // - image reads, whose coordinate and result registers the decoder records in full.
+        // Branches, stores, atomics, buffer and export instructions, and anything unknown reject.
         if (!pending.empty()) {
-            const bool independentAlu = i.family == RdnaInstructionFamily::VOP1 || i.family == RdnaInstructionFamily::VOP2 ||
-                                        i.family == RdnaInstructionFamily::VOP3 || i.family == RdnaInstructionFamily::VOP3P;
-            if (!independentAlu || i.destination.kind != RdnaOperandKind::VectorRegister) fail();
+            const bool vectorAlu = i.family == RdnaInstructionFamily::VOP1 || i.family == RdnaInstructionFamily::VOP2 ||
+                                   i.family == RdnaInstructionFamily::VOP3 || i.family == RdnaInstructionFamily::VOP3P;
+            const bool compare = i.family == RdnaInstructionFamily::VOPC;
+            const bool scalar = i.family == RdnaInstructionFamily::SOP1 || i.family == RdnaInstructionFamily::SOP2 ||
+                                i.family == RdnaInstructionFamily::SOPK || i.family == RdnaInstructionFamily::SOPC ||
+                                i.family == RdnaInstructionFamily::SMEM || i.op == RdnaOpcode::SWaitcnt || i.op == RdnaOpcode::SNop;
+            bool imageRead = i.family == RdnaInstructionFamily::MIMG && i.destination.kind == RdnaOperandKind::VectorRegister;
+            switch (i.op) {
+                case RdnaOpcode::ImageStore: case RdnaOpcode::ImageStoreMip: case RdnaOpcode::ImageStorePck: case RdnaOpcode::ImageStoreMipPck:
+                case RdnaOpcode::ImageAtomicAdd: case RdnaOpcode::ImageAtomicAnd: case RdnaOpcode::ImageAtomicCmpswap: case RdnaOpcode::ImageAtomicDec:
+                case RdnaOpcode::ImageAtomicFcmpswap: case RdnaOpcode::ImageAtomicFmax: case RdnaOpcode::ImageAtomicFmin: case RdnaOpcode::ImageAtomicInc:
+                case RdnaOpcode::ImageAtomicOr: case RdnaOpcode::ImageAtomicSmax: case RdnaOpcode::ImageAtomicSmin: case RdnaOpcode::ImageAtomicSub:
+                case RdnaOpcode::ImageAtomicSwap: case RdnaOpcode::ImageAtomicUmax: case RdnaOpcode::ImageAtomicUmin: case RdnaOpcode::ImageAtomicXor:
+                case RdnaOpcode::ImageBvhIntersectRay: case RdnaOpcode::ImageBvh64IntersectRay:
+                    imageRead = false;
+                    break;
+                default:
+                    break;
+            }
+            if (vectorAlu && i.destination.kind != RdnaOperandKind::VectorRegister) fail();
+            if (!vectorAlu && !compare && !scalar && !imageRead) fail();
             const auto overlapsPartial = [&](const RdnaOperand& operand, std::uint32_t count) {
                 if (operand.kind != RdnaOperandKind::VectorRegister) return false;
                 return std::any_of(pending.begin(), pending.end(), [&](const auto& pair) {
                     return pair.first >= operand.reg && pair.first - operand.reg < count;
                 });
             };
-            const auto count = i.is64Bit ? 2u : 1u;
+            const auto sourceCount = imageRead ? std::max(4u, i.imageAddressComponents) : (i.is64Bit ? 2u : 1u);
+            const auto resultCount = imageRead ? std::max({1u, i.dataDwordCount, i.dataComponents}) : (i.is64Bit ? 2u : 1u);
             for (const auto& source : {i.source0, i.source1, i.source2, i.source3})
-                if (overlapsPartial(source, count)) fail();
-            if (overlapsPartial(i.destination, count) || overlapsPartial(i.destination2, count)) fail();
+                if (overlapsPartial(source, sourceCount)) fail();
+            if (imageRead && i.imageNsaDwordCount != 0u)
+                for (const auto reg : i.imageNsaVectorRegisters)
+                    if (pending.contains(reg)) fail();
+            if (overlapsPartial(i.destination, resultCount) || overlapsPartial(i.destination2, resultCount)) fail();
         }
         const bool alu = i.family == RdnaInstructionFamily::VOP1 || i.family == RdnaInstructionFamily::VOP2 ||
                          i.family == RdnaInstructionFamily::VOP3 || i.family == RdnaInstructionFamily::VOP3P || i.family == RdnaInstructionFamily::VOPC;
@@ -123,5 +168,6 @@ inline void ValidateFixedFunctionInterpolation(const RdnaProgram& decoded,
         if (i.destination2.kind == RdnaOperandKind::VectorRegister) live.erase(i.destination2.reg);
     }
     if (!pending.empty()) fail();
+#undef fail
 }
 }
