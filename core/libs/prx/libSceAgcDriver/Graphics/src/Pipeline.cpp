@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <list>
 #include <mutex>
 #include <type_traits>
@@ -100,7 +101,10 @@ Pipeline::Pipeline(const Context& context, const State& state, const VertexInput
     Require(state.hasColorTarget || (context.limits.framebufferNoAttachmentsSampleCounts & VK_SAMPLE_COUNT_1_BIT) != 0, "device does not support single-sample rendering without attachments");
     Require(!depthBounds || context.depthBounds, "device does not support the depth bounds test");
     Require(!depthBias || state.depthBiasClamp == 0.0f || context.depthBiasClamp, "device does not support depth bias clamping");
-    Require(!state.negativeOneToOne || context.depthClipControl, "negative-one-to-one depth clipping requires VK_EXT_depth_clip_control with depthClipControl enabled");
+    // MoltenVK builds without VK_EXT_depth_clip_control: APS5_APPROX_DEPTH_CLIP=1 keeps the zero-to-one
+    // clip volume, so geometry with negative clip-space z is clipped. Enough for flat 2D titles only.
+    static const bool approximateDepthClip = [] { const char* value = std::getenv("APS5_APPROX_DEPTH_CLIP"); return value != nullptr && std::strcmp(value, "1") == 0; }();
+    Require(!state.negativeOneToOne || context.depthClipControl || approximateDepthClip, "negative-one-to-one depth clipping requires VK_EXT_depth_clip_control with depthClipControl enabled");
     if (state.rectList) Require(context.tessellationShader && context.limits.maxTessellationPatchSize >= 4, "rect-list requires tessellation with four output control points");
     if (state.stages.tessellation) {
         Require(context.tessellationShader, "device does not support tessellation shaders");
@@ -192,7 +196,7 @@ Pipeline::Pipeline(const Context& context, const State& state, const VertexInput
         VkPipelineViewportStateCreateInfo viewports{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
         VkPipelineViewportDepthClipControlCreateInfoEXT depthClip{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_DEPTH_CLIP_CONTROL_CREATE_INFO_EXT};
         depthClip.negativeOneToOne = state.negativeOneToOne;
-        if (state.negativeOneToOne) viewports.pNext = &depthClip;
+        if (state.negativeOneToOne && context.depthClipControl) viewports.pNext = &depthClip;
         viewports.viewportCount = 1;
         viewports.scissorCount = 1;
         std::vector<VkDynamicState> dynamicStates{VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
