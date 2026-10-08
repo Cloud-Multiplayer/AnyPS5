@@ -7,6 +7,8 @@
 // thread-specific data.
 #include "HostSymbols.hpp"
 
+#include <codegen/x86/X64InstructionDecoder.hpp>
+
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
@@ -95,7 +97,7 @@ struct Module {
 
 std::vector<std::unique_ptr<Module>> modules;
 std::size_t staticTlsBytes = 0;
-pthread_key_t threadPointerKey, stackGuardKey;
+pthread_key_t threadPointerKey, stackGuardKey, scratchKey;
 bool verbose = false;
 
 [[noreturn]] void Fail(const std::string& message) {
@@ -156,6 +158,9 @@ std::uint32_t TsdOffset(pthread_key_t key) {
 // mov %fs:0, %reg         64 [48|4c] 8b /r(mod=00 rm=100) 25 00000000   -> same load from the TSD slot via GS
 // movl $imm32, %fs:0x28   64 c7 04 25 28000000 imm32                    -> same store into a second TSD slot
 std::size_t RewriteThreadPointerAccesses(std::uint8_t* code, std::size_t bytes) {
+    // APS5_LOADER_NO_FS_REWRITE=1 leaves every access to the fault fallback, which is how that path is tested.
+    static const bool disabled = std::getenv("APS5_LOADER_NO_FS_REWRITE") != nullptr;
+    if (disabled) return 0;
     const auto threadPointerOffset = TsdOffset(threadPointerKey);
     const auto stackGuardOffset = TsdOffset(stackGuardKey);
     std::size_t rewritten = 0;
@@ -174,6 +179,124 @@ std::size_t RewriteThreadPointerAccesses(std::uint8_t* code, std::size_t bytes) 
         }
     }
     return rewritten;
+}
+
+// Fallback for FS-relative instructions the load-time rewrite does not know. With no FS base the instruction
+// faults; the handler decodes it at the faulting address, where the instruction boundary is certain, and
+// continues in a thunk that performs the same operation relative to the thread pointer:
+//
+//     mov %r11, %gs:scratch      ; r10 when the instruction itself uses r11
+//     mov %gs:threadPointer, %r11
+//     <instruction with fs:disp32 replaced by disp32(%r11)>
+//     mov %gs:scratch, %r11
+//     jmp *next(%rip)
+//
+// The site keeps faulting on every execution, which is slow but always correct; each new site is reported
+// once so its form can be added to RewriteThreadPointerAccesses.
+constexpr std::size_t FsThunkBytes = 64, FsThunkCapacity = 4096;
+struct FsThunk {
+    std::atomic<std::uintptr_t> site{0};
+    std::uint8_t* code = nullptr;
+};
+FsThunk fsThunks[FsThunkCapacity];
+std::uint8_t* fsThunkPool = nullptr;
+std::atomic<std::size_t> fsThunkCount{0};
+std::atomic_flag fsThunkLock = ATOMIC_FLAG_INIT;
+struct sigaction previousSegv, previousBus;
+
+const Module* GuestCodeAt(std::uintptr_t address) {
+    for (const auto& module : modules) {
+        const auto base = reinterpret_cast<std::uintptr_t>(module->base);
+        if (address < base || address >= base + module->span) continue;
+        for (const auto& segment : module->headers)
+            if (segment.type == PtLoad && (segment.flags & 1) != 0 && address - base >= segment.vaddr && address - base < segment.vaddr + segment.filesz) return module.get();
+    }
+    return nullptr;
+}
+
+// Returns the thunk for the FS-relative instruction at site, or null when it has no form handled here.
+std::uint8_t* FsThunkFor(std::uintptr_t site) {
+    for (std::size_t i = 0, count = fsThunkCount.load(std::memory_order_acquire); i < count; ++i)
+        if (fsThunks[i].site.load(std::memory_order_acquire) == site) return fsThunks[i].code;
+    const auto* bytes = reinterpret_cast<const std::uint8_t*>(site);
+    Codegen::DecodedInstructionInfo info{};
+    try {
+        info = Codegen::X64InstructionDecoder().DecodeInstruction(bytes, 15);
+    } catch (...) {
+        return nullptr;
+    }
+    const auto modrmIndex = info.OpcodeOffset + (info.IsTwoByteOpcode ? 2 : 1);
+    if (info.SegmentPrefix != 0x64 || !info.HasModRm || info.Length < modrmIndex + 6 || info.Length > 15) return nullptr;
+    const auto modrm = bytes[modrmIndex];
+    // Absolute fs:disp32 only: mod=00, rm=100 with SIB 0x25 (no base, no index).
+    if ((modrm & 0xc7) != 0x04 || bytes[modrmIndex + 1] != 0x25) return nullptr;
+    const auto rex = info.RexPrefix;
+    // Adding a REX prefix would turn AH/CH/DH/BH operands into SPL/BPL/SIL/DIL.
+    const bool byteOperand = !info.IsTwoByteOpcode && (bytes[info.OpcodeOffset] & 1) == 0 && bytes[info.OpcodeOffset] < 0xc0;
+    if (rex == 0 && byteOperand && ((modrm >> 3) & 7) >= 4) return nullptr;
+    const unsigned operandRegister = ((modrm >> 3) & 7) | ((rex & 4) != 0 ? 8u : 0u);
+    const std::uint8_t scratch = operandRegister == 11 ? 2 : 3;  // low three bits of r10 or r11
+
+    while (fsThunkLock.test_and_set(std::memory_order_acquire)) {}
+    const auto index = fsThunkCount.load(std::memory_order_relaxed);
+    if (index == FsThunkCapacity) {
+        fsThunkLock.clear(std::memory_order_release);
+        return nullptr;
+    }
+    auto* code = fsThunkPool + index * FsThunkBytes;
+    auto* out = code;
+    const auto emit = [&](std::initializer_list<std::uint8_t> values) { for (const auto value : values) *out++ = value; };
+    const auto emit32 = [&](std::uint32_t value) { std::memcpy(out, &value, 4); out += 4; };
+    const auto gsAccess = [&](std::uint8_t opcode, pthread_key_t key) {
+        emit({0x65, 0x4c, opcode, static_cast<std::uint8_t>(0x04 | (scratch << 3)), 0x25});
+        emit32(static_cast<std::uint32_t>(key) * 8);
+    };
+    gsAccess(0x89, scratchKey);
+    gsAccess(0x8b, threadPointerKey);
+    const auto prefixEnd = info.OpcodeOffset - (rex != 0 ? 1 : 0);
+    for (std::size_t i = 0; i < prefixEnd; ++i)
+        if (bytes[i] != 0x64) *out++ = bytes[i];
+    *out++ = static_cast<std::uint8_t>((rex != 0 ? rex : 0x40) | 0x01);
+    for (std::size_t i = info.OpcodeOffset; i < modrmIndex; ++i) *out++ = bytes[i];
+    *out++ = static_cast<std::uint8_t>(0x80 | (modrm & 0x38) | scratch);
+    for (std::size_t i = modrmIndex + 2; i < info.Length; ++i) *out++ = bytes[i];
+    gsAccess(0x8b, scratchKey);
+    emit({0xff, 0x25, 0, 0, 0, 0});
+    const std::uint64_t next = site + info.Length;
+    std::memcpy(out, &next, 8);
+    fsThunks[index].code = code;
+    fsThunks[index].site.store(site, std::memory_order_release);
+    fsThunkCount.store(index + 1, std::memory_order_release);
+    fsThunkLock.clear(std::memory_order_release);
+
+    char text[160];
+    int length = std::snprintf(text, sizeof(text), "aps5-run: FS access not rewritten at load, emulated on each use: %s+0x%zx:", GuestCodeAt(site)->path.filename().c_str(), static_cast<std::size_t>(site - reinterpret_cast<std::uintptr_t>(GuestCodeAt(site)->base)));
+    for (std::size_t i = 0; i < info.Length && length < static_cast<int>(sizeof(text)) - 4; ++i) length += std::snprintf(text + length, sizeof(text) - length, " %02x", bytes[i]);
+    text[length++] = '\n';
+    write(STDERR_FILENO, text, length);
+    return code;
+}
+
+void GuestFault(int signal, siginfo_t* info, void* context) {
+    auto& state = static_cast<ucontext_t*>(context)->uc_mcontext->__ss;
+    if (GuestCodeAt(state.__rip) != nullptr)
+        if (auto* thunk = FsThunkFor(state.__rip)) {
+            state.__rip = reinterpret_cast<std::uintptr_t>(thunk);
+            return;
+        }
+    const auto& previous = signal == SIGBUS ? previousBus : previousSegv;
+    if ((previous.sa_flags & SA_SIGINFO) != 0 && previous.sa_sigaction != nullptr) return previous.sa_sigaction(signal, info, context);
+    ::signal(signal, SIG_DFL);
+}
+
+void InstallGuestFaultHandler() {
+    fsThunkPool = static_cast<std::uint8_t*>(mmap(nullptr, FsThunkBytes * FsThunkCapacity, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANON, -1, 0));
+    if (fsThunkPool == MAP_FAILED) Fail("cannot allocate FS access thunks");
+    struct sigaction action {};
+    action.sa_sigaction = &GuestFault;
+    action.sa_flags = SA_SIGINFO | SA_RESTART;
+    sigemptyset(&action.sa_mask);
+    if (sigaction(SIGSEGV, &action, &previousSegv) != 0 || sigaction(SIGBUS, &action, &previousBus) != 0) Fail("cannot install the guest fault handler");
 }
 
 Module* Load(const std::filesystem::path& path) {
@@ -535,7 +658,10 @@ int main(int count, char** arguments) {
     verbose = std::getenv("APS5_LOADER_VERBOSE") != nullptr;
     std::set_terminate(&ReportTermination);
     if (count < 2) Fail("usage: aps5-run <relinked app.elf> [arguments]");
-    if (pthread_key_create(&threadPointerKey, nullptr) != 0 || pthread_key_create(&stackGuardKey, nullptr) != 0) Fail("cannot create thread-specific slots");
+    if (pthread_key_create(&threadPointerKey, nullptr) != 0 || pthread_key_create(&stackGuardKey, nullptr) != 0 || pthread_key_create(&scratchKey, nullptr) != 0) Fail("cannot create thread-specific slots");
+    // Before the system libraries load: their write watch installs its own handler and passes on what it
+    // does not own.
+    InstallGuestFaultHandler();
     // SDL and the graphics driver load the Vulkan implementation named here. MoltenVK ships beside the system
     // libraries; an explicit setting wins.
     if (const auto bundled = std::filesystem::absolute(arguments[1]).parent_path() / "libs" / "libMoltenVK.dylib"; std::filesystem::exists(bundled)) setenv("SDL_VULKAN_LIBRARY", bundled.c_str(), 0);
