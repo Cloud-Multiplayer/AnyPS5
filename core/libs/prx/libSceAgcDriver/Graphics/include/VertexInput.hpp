@@ -2,6 +2,8 @@
 #define CORE_LIBS_PRX_LIBSCEAGCDRIVER_GRAPHICS_INCLUDE_VERTEXINPUT_HPP
 
 #include "prx/libSceAgcDriver/Graphics/include/Shaders.hpp"
+#include <cstdio>
+#include <cstdlib>
 #include <algorithm>
 #include <limits>
 #include <set>
@@ -140,6 +142,7 @@ inline std::size_t VertexBufferReadSize(const ShaderRecompiler::VertexAttribute&
     Require(attribute.fetchIndex <= 1, "unsupported vertex fetch index");
     const auto index = attribute.fetchIndex == 0 ? maxIndex : firstInstance + instances - 1u;
     const auto bytes = DecodeVertexFormat(attribute).bytes;
+    if (!(stride == 0 || index < records) && std::getenv("APS5_TRACE_FETCH") != nullptr) std::fprintf(stderr, "[fetch] record count: fields=%08x %08x %08x %08x stride=%u records=%u index=%u maxIndex=%u instances=%u firstInstance=%u fetchIndex=%u location=%u\n", attribute.resource.fields[0], attribute.resource.fields[1], attribute.resource.fields[2], attribute.resource.fields[3], stride, records, index, maxIndex, instances, firstInstance, attribute.fetchIndex, attribute.location);
     Require(stride == 0 || index < records, "vertex fetch exceeds descriptor record count");
     const auto available = stride == 0 ? static_cast<std::uint64_t>(records) : static_cast<std::uint64_t>(records) * stride;
     const auto required = static_cast<std::uint64_t>(stride) * index + bytes;

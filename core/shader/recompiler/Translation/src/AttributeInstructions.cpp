@@ -1,3 +1,5 @@
+#include <cstdio>
+#include <cstdlib>
 #include "Translation/AttributeInstructions.hpp"
 #include "Translation/TranslationContext.hpp"
 #include "Recompiler.hpp"
@@ -191,6 +193,7 @@ void TranslationContext::TranslateEmbeddedFetch(const RdnaInstruction& instructi
             std::uint8_t& required = program.Info().vertexFetchComponents[attribute];
             required = static_cast<std::uint8_t>(std::max<std::uint32_t>(required, memoryComponent + 1u));
         } else {
+            if (std::getenv("APS5_TRACE_FETCH") != nullptr) std::fprintf(stderr, "[fetch] selector: fields=%08x %08x %08x %08x dstSel=0x%03x component=%u selector=%u attribute=%u components=%u formatted=%d typed=%d pc=%u\n", resource.fields[0], resource.fields[1], resource.fields[2], resource.fields[3], dstSel, component, selector, attribute, componentCount, instruction.formatted ? 1 : 0, instruction.typed ? 1 : 0, instruction.programCounter);
             throw std::runtime_error("invalid embedded fetch component selector");
         }
         writeOperand(offsetOperand(instruction.destination, component), value);
