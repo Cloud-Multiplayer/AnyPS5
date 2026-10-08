@@ -35,6 +35,18 @@ long Aps5MacGetdents64(int descriptor, void* buffer, std::size_t bytes);
 #define MAP_FIXED_NOREPLACE 0x40000000
 void* Aps5MacMmap(void* address, std::size_t bytes, int protection, int flags, int descriptor, off_t offset);
 
+int Aps5MacMprotect(void* address, std::size_t bytes, int protection);
+// Write watch hooks (libc/src/specifics/macos/MacWriteWatch.inl). WillWrite must precede a system call that
+// writes into memory the guest can reach: a watched page is write-protected and the kernel would fail with
+// EFAULT instead of faulting.
+void Aps5MacWatchProtectionChanged(void* address, std::size_t bytes, int protection);
+void Aps5MacWillWrite(void* address, std::size_t bytes);
+// Protection the guest set on a watched page (PROT_* bits), or -1 when the address is not watched. A watched
+// page is really read-only between a collection and the next write, so code that asks the kernel for a
+// page's protection has to ask here first. runEnd receives the end of the run sharing the answer, at most
+// limit: equal protection when watched, the next watched page when not.
+int Aps5MacWatchLogicalProtection(std::uintptr_t address, std::uintptr_t limit, std::uintptr_t* runEnd);
+
 // Linux anonymous memory file. Backed by an unlinked temporary file.
 #define MFD_CLOEXEC 1u
 int memfd_create(const char* name, unsigned int flags);
@@ -53,6 +65,7 @@ const char* Aps5MacProcSelfMaps(void);
 }
 
 #define mmap Aps5MacMmap
+#define mprotect Aps5MacMprotect
 
 // Per-thread usage is not available through getrusage on macOS; process usage is reported instead.
 #ifndef RUSAGE_THREAD

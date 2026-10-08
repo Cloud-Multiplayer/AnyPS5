@@ -161,6 +161,9 @@ static int NativeFlock(int descriptor, int operation) {
     return ::flock(descriptor, operation);
 }
 static std::int64_t NativePread(int descriptor, void* buf, std::size_t nbytes, std::int64_t offset) {
+#if defined(__APPLE__)
+    Aps5MacWillWrite(buf, nbytes);
+#endif
     return static_cast<std::int64_t>(::pread(descriptor, buf, nbytes, static_cast<off_t>(offset)));
 }
 static std::int64_t NativePwrite(int descriptor, const void* buf, std::size_t nbytes, std::int64_t offset) {

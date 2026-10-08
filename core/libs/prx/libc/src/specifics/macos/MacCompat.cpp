@@ -2,6 +2,7 @@
 
 #include <sys/mman.h>
 #undef mmap
+#undef mprotect
 
 #include <cerrno>
 #include <cstdlib>
@@ -30,8 +31,19 @@ int pthread_getattr_np(pthread_t thread, pthread_attr_t* attributes) {
 
 int sched_getcpu(void) { return 0; }
 
+int Aps5MacMprotect(void* address, std::size_t bytes, int protection) {
+    const int result = ::mprotect(address, bytes, protection);
+    if (result == 0) Aps5MacWatchProtectionChanged(address, bytes, protection);
+    return result;
+}
+
 void* Aps5MacMmap(void* address, std::size_t bytes, int protection, int flags, int descriptor, off_t offset) {
-    if ((flags & MAP_FIXED_NOREPLACE) == 0) return ::mmap(address, bytes, protection, flags, descriptor, offset);
+    if ((flags & MAP_FIXED_NOREPLACE) == 0) {
+        void* result = ::mmap(address, bytes, protection, flags, descriptor, offset);
+        // A fixed mapping replaces whatever was there, including a watch protection.
+        if (result != MAP_FAILED && (flags & MAP_FIXED) != 0) Aps5MacWatchProtectionChanged(result, bytes, protection);
+        return result;
+    }
     void* result = ::mmap(address, bytes, protection, flags & ~(MAP_FIXED_NOREPLACE | MAP_FIXED), descriptor, offset);
     if (result == MAP_FAILED || result == address) return result;
     ::munmap(result, bytes);
@@ -104,9 +116,15 @@ const char* Aps5MacProcSelfMaps(void) {
         mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
         mach_port_t object = MACH_PORT_NULL;
         if (mach_vm_region(mach_task_self(), &address, &size, VM_REGION_BASIC_INFO_64, reinterpret_cast<vm_region_info_t>(&info), &count, &object) != KERN_SUCCESS) break;
-        std::fprintf(file, "%llx-%llx %c%c%c%c %08llx 00:00 0\n", static_cast<unsigned long long>(address), static_cast<unsigned long long>(address + size),
-                     (info.protection & VM_PROT_READ) ? 'r' : '-', (info.protection & VM_PROT_WRITE) ? 'w' : '-', (info.protection & VM_PROT_EXECUTE) ? 'x' : '-',
-                     info.shared ? 's' : 'p', static_cast<unsigned long long>(info.offset));
+        // Watched pages are listed with the protection the guest set, not the watch's write protection.
+        for (std::uintptr_t cursor = address, last = address + size; cursor < last;) {
+            std::uintptr_t runEnd = last;
+            const int watched = Aps5MacWatchLogicalProtection(cursor, last, &runEnd);
+            const int protection = watched >= 0 ? watched : ((info.protection & VM_PROT_READ) ? 1 : 0) | ((info.protection & VM_PROT_WRITE) ? 2 : 0) | ((info.protection & VM_PROT_EXECUTE) ? 4 : 0);
+            std::fprintf(file, "%llx-%llx %c%c%c%c %08llx 00:00 0\n", static_cast<unsigned long long>(cursor), static_cast<unsigned long long>(runEnd),
+                         (protection & 1) ? 'r' : '-', (protection & 2) ? 'w' : '-', (protection & 4) ? 'x' : '-', info.shared ? 's' : 'p', static_cast<unsigned long long>(info.offset));
+            cursor = runEnd;
+        }
         address += size;
     }
     std::fclose(file);

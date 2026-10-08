@@ -542,6 +542,13 @@ bool describePages(std::uintptr_t address, std::size_t bytes, Emit&& emit) {
 #elif defined(__APPLE__)
         // One region lookup per run. The Linux path below reads the whole address-space listing, which on
         // macOS would have to be generated for every query.
+        std::uintptr_t watchEnd = end;
+        if (const int watched = Aps5MacWatchLogicalProtection(cursor, end, &watchEnd); watched >= 0) {
+            const bool logicalRead = (watched & 1) != 0;
+            if (!emit(PageRun{cursor, watchEnd, logicalRead, logicalRead && (watched & 2) != 0})) return true;
+            cursor = watchEnd;
+            continue;
+        }
         mach_vm_address_t regionAddress = cursor;
         mach_vm_size_t regionSize = 0;
         vm_region_basic_info_data_64_t region{};
@@ -552,12 +559,13 @@ bool describePages(std::uintptr_t address, std::size_t bytes, Emit&& emit) {
             return true;
         }
         if (regionAddress > cursor) {
-            const auto gapEnd = std::min<std::uintptr_t>(end, regionAddress);
+            const auto gapEnd = std::min<std::uintptr_t>(watchEnd, regionAddress);
             if (!emit(PageRun{cursor, gapEnd, false, false})) return true;
             cursor = gapEnd;
             continue;
         }
-        const auto next = std::min<std::uintptr_t>(end, regionAddress + regionSize);
+        // Stops at the next watched page: its real protection is not the guest's.
+        const auto next = std::min<std::uintptr_t>(watchEnd, regionAddress + regionSize);
         const bool readable = (region.protection & VM_PROT_READ) != 0;
         if (!emit(PageRun{cursor, next, readable, readable && (region.protection & VM_PROT_WRITE) != 0})) return true;
         cursor = next;
