@@ -1,0 +1,113 @@
+#if defined(__APPLE__)
+
+#include <sys/mman.h>
+#undef mmap
+
+#include <cerrno>
+#include <cstdlib>
+#include <cstdio>
+#include <cstring>
+#include <mutex>
+#include <string>
+
+#include <dirent.h>
+#include <fcntl.h>
+#include <mach/mach.h>
+#include <mach/mach_vm.h>
+#include <unistd.h>
+
+extern "C" ssize_t __getdirentries64(int, void*, std::size_t, off_t*);
+
+extern "C" {
+
+int pthread_getattr_np(pthread_t thread, pthread_attr_t* attributes) {
+    if (const int result = pthread_attr_init(attributes); result != 0) return result;
+    // pthread_get_stackaddr_np returns the high end of the stack.
+    const auto size = pthread_get_stacksize_np(thread);
+    auto* high = static_cast<char*>(pthread_get_stackaddr_np(thread));
+    return pthread_attr_setstack(attributes, high - size, size);
+}
+
+int sched_getcpu(void) { return 0; }
+
+void* Aps5MacMmap(void* address, std::size_t bytes, int protection, int flags, int descriptor, off_t offset) {
+    if ((flags & MAP_FIXED_NOREPLACE) == 0) return ::mmap(address, bytes, protection, flags, descriptor, offset);
+    void* result = ::mmap(address, bytes, protection, flags & ~(MAP_FIXED_NOREPLACE | MAP_FIXED), descriptor, offset);
+    if (result == MAP_FAILED || result == address) return result;
+    ::munmap(result, bytes);
+    errno = EEXIST;
+    return MAP_FAILED;
+}
+
+int memfd_create(const char*, unsigned int) {
+    char path[] = "/tmp/aps5-memfd-XXXXXX";
+    const int descriptor = ::mkstemp(path);
+    if (descriptor < 0) return -1;
+    ::unlink(path);
+    ::fcntl(descriptor, F_SETFD, FD_CLOEXEC);
+    return descriptor;
+}
+
+long Aps5MacGetdents64(int descriptor, void* buffer, std::size_t bytes) {
+    // One host record becomes one Linux record of at most the same size plus padding, so half the buffer is
+    // read and converted into the other half's worth of output.
+    char host[8192];
+    const auto start = ::lseek(descriptor, 0, SEEK_CUR);
+    off_t position = 0;
+    const auto read = __getdirentries64(descriptor, host, sizeof(host), &position);
+    if (read <= 0) return read;
+    std::size_t written = 0;
+    off_t consumed = start;
+    for (ssize_t offset = 0; offset < read;) {
+        const auto* entry = reinterpret_cast<const struct dirent*>(host + offset);
+        if (entry->d_reclen == 0) break;
+        const std::size_t length = (offsetof(dirent64, d_name) + entry->d_namlen + 1 + 7) & ~std::size_t{7};
+        if (written + length > bytes) {
+            // The remaining host records do not fit: resume from the first one not delivered.
+            ::lseek(descriptor, consumed, SEEK_SET);
+            if (written == 0) {
+                errno = EINVAL;
+                return -1;
+            }
+            return static_cast<long>(written);
+        }
+        auto* out = reinterpret_cast<dirent64*>(static_cast<char*>(buffer) + written);
+        out->d_ino = entry->d_ino;
+        out->d_off = static_cast<std::int64_t>(entry->d_seekoff);
+        out->d_reclen = static_cast<unsigned short>(length);
+        out->d_type = entry->d_type;
+        std::memcpy(out->d_name, entry->d_name, entry->d_namlen);
+        out->d_name[entry->d_namlen] = '\0';
+        written += length;
+        consumed = static_cast<off_t>(entry->d_seekoff);
+        offset += entry->d_reclen;
+    }
+    return static_cast<long>(written);
+}
+
+const char* Aps5MacProcSelfMaps(void) {
+    static std::mutex mutex;
+    static std::string path;
+    const std::lock_guard lock(mutex);
+    if (path.empty()) path = "/tmp/aps5-maps-" + std::to_string(::getpid());
+    std::FILE* file = std::fopen(path.c_str(), "w");
+    if (file == nullptr) return path.c_str();
+    mach_vm_address_t address = 0;
+    for (;;) {
+        mach_vm_size_t size = 0;
+        vm_region_basic_info_data_64_t info{};
+        mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
+        mach_port_t object = MACH_PORT_NULL;
+        if (mach_vm_region(mach_task_self(), &address, &size, VM_REGION_BASIC_INFO_64, reinterpret_cast<vm_region_info_t>(&info), &count, &object) != KERN_SUCCESS) break;
+        std::fprintf(file, "%llx-%llx %c%c%c%c %08llx 00:00 0\n", static_cast<unsigned long long>(address), static_cast<unsigned long long>(address + size),
+                     (info.protection & VM_PROT_READ) ? 'r' : '-', (info.protection & VM_PROT_WRITE) ? 'w' : '-', (info.protection & VM_PROT_EXECUTE) ? 'x' : '-',
+                     info.shared ? 's' : 'p', static_cast<unsigned long long>(info.offset));
+        address += size;
+    }
+    std::fclose(file);
+    return path.c_str();
+}
+
+}
+
+#endif

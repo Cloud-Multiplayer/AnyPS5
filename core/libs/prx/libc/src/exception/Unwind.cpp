@@ -6,9 +6,9 @@
 #include <windows.h>
 #endif
 
-#if defined(__linux__) || defined(_WIN32)
+#if (defined(__linux__) || defined(__APPLE__)) || defined(_WIN32)
 
-#if defined(_WIN32) || defined(__linux__)
+#if defined(_WIN32) || (defined(__linux__) || defined(__APPLE__))
 extern "C" _Unwind_Reason_Code __gxx_personality_v0(int, _Unwind_Action, std::uint64_t, _Unwind_Exception*, _Unwind_Context*);
 extern "C" _Unwind_Reason_Code __gcc_personality_v0(int, _Unwind_Action, std::uint64_t, _Unwind_Exception*, _Unwind_Context*);
 #endif
