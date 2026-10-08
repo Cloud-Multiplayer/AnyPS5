@@ -161,14 +161,22 @@ private:
         std::vector<std::uint8_t> pages;
     };
 
-    // Shared with the fault handler, so it cannot be a mutex: a spin lock is async-signal-safe. Nothing
-    // that holds it touches watched memory.
+    // Shared with the fault handler, so it cannot be a mutex. Turns are handed out in order: with a plain
+    // test-and-set lock a thread that collects in a loop kept winning it and writers waiting in the handler
+    // starved, which under Rosetta made a contended write take milliseconds. Nothing that holds the lock
+    // touches watched memory.
+    struct Turns {
+        std::atomic<std::uint64_t> next{0};
+        std::atomic<std::uint64_t> serving{0};
+    };
+
     struct Lock {
-        explicit Lock(std::atomic_flag& flag) : _flag(flag) {
-            while (_flag.test_and_set(std::memory_order_acquire)) {}
+        explicit Lock(Turns& turns) : _turns(turns), _turn(turns.next.fetch_add(1, std::memory_order_relaxed)) {
+            while (_turns.serving.load(std::memory_order_acquire) != _turn) ::sched_yield();
         }
-        ~Lock() { _flag.clear(std::memory_order_release); }
-        std::atomic_flag& _flag;
+        ~Lock() { _turns.serving.store(_turn + 1, std::memory_order_release); }
+        Turns& _turns;
+        std::uint64_t _turn;
     };
 
     Watch() {
@@ -289,7 +297,7 @@ private:
     }
 
     bool _available = false;
-    std::atomic_flag _lock = ATOMIC_FLAG_INIT;
+    Turns _lock;
     std::map<std::uintptr_t, Range> _ranges;
     std::vector<std::pair<std::uintptr_t, std::uintptr_t>> _hostWrites;
     struct sigaction _previousBus {};

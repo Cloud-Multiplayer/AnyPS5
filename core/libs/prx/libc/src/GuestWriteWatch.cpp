@@ -28,6 +28,7 @@
 #include <cstring>
 #include <mach/mach.h>
 #include <mach/mach_vm.h>
+#include <sched.h>
 #include <sys/mman.h>
 #endif
 
