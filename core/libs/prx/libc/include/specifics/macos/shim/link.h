@@ -62,8 +62,9 @@ static constexpr std::int64_t DT_FINI = 13;
 static constexpr int RTLD_DL_LINKMAP = 2;
 
 extern "C" {
-// Reports the guest ELF modules only; native system libraries are Mach-O images and are not listed.
-int dl_iterate_phdr(int (*callback)(dl_phdr_info*, std::size_t, void*), void* data);
+// Reports the guest modules only; native system libraries are Mach-O images and are not listed. Same symbol
+// as specifics/linux/ElfTypes.hpp declares on macOS (libc/src/specifics/macos/GuestImages.cpp).
+int dl_iterate_phdr(int (*callback)(dl_phdr_info*, std::size_t, void*), void* data) __asm__("_dl_iterate_phdr_nid_no_patch");
 // Guest modules only: fails for an address inside a native image.
 int dladdr1(const void* address, Dl_info* info, void** extra, int flags);
 }

@@ -3,6 +3,9 @@
 #include <sys/mman.h>
 #undef mmap
 #undef mprotect
+#undef fcntl
+
+#include <cstdarg>
 
 #include <cerrno>
 #include <cstdlib>
@@ -49,6 +52,15 @@ void* Aps5MacMmap(void* address, std::size_t bytes, int protection, int flags, i
     ::munmap(result, bytes);
     errno = EEXIST;
     return MAP_FAILED;
+}
+
+int Aps5MacFcntl(int descriptor, int command, ...) {
+    if (command == F_ADD_SEALS) return 0;
+    va_list arguments;
+    va_start(arguments, command);
+    void* argument = va_arg(arguments, void*);
+    va_end(arguments);
+    return ::fcntl(descriptor, command, argument);
 }
 
 int memfd_create(const char*, unsigned int) {

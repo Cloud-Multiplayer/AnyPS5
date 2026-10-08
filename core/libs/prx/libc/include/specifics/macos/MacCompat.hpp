@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cxxabi.h>
+#include <fcntl.h>
 #include <pthread.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
@@ -50,6 +51,14 @@ int Aps5MacWatchLogicalProtection(std::uintptr_t address, std::uintptr_t limit, 
 
 // Linux anonymous memory file. Backed by an unlinked temporary file.
 #define MFD_CLOEXEC 1u
+// File sealing does not exist on macOS. The flag and the seal request are accepted and do nothing: the
+// seals only guard the backing file against resizing by other holders of the descriptor, and nothing else
+// holds it here.
+#define MFD_ALLOW_SEALING 2u
+#define F_ADD_SEALS 0x7fff0409
+#define F_SEAL_SHRINK 0x0002
+#define F_SEAL_GROW 0x0004
+int Aps5MacFcntl(int descriptor, int command, ...);
 int memfd_create(const char* name, unsigned int flags);
 
 // Provided by core/macos/loader: queues a task for the process main thread, the only thread AppKit accepts
@@ -66,70 +75,13 @@ const char* Aps5MacProcSelfMaps(void);
 }
 
 #define mmap Aps5MacMmap
+#define fcntl Aps5MacFcntl
 #define mprotect Aps5MacMprotect
 
 // Per-thread usage is not available through getrusage on macOS; process usage is reported instead.
 #ifndef RUSAGE_THREAD
 #define RUSAGE_THREAD RUSAGE_SELF
 #endif
-
-// Itanium C++ ABI type_info layouts. libstdc++ publishes them in <cxxabi.h>; libc++abi keeps them private.
-// They are only used to read type_info objects through casts, never constructed.
-namespace __cxxabiv1 {
-
-extern "C" int __cxa_thread_atexit(void (*destructor)(void*), void* object, void* dso) noexcept;
-
-class __class_type_info : public std::type_info {
-public:
-    ~__class_type_info() override;
-};
-
-class __si_class_type_info : public __class_type_info {
-public:
-    ~__si_class_type_info() override;
-    const __class_type_info* __base_type;
-};
-
-struct __base_class_type_info {
-    const __class_type_info* __base_type;
-    long __offset_flags;
-    enum __offset_flags_masks { __virtual_mask = 0x1, __public_mask = 0x2, __offset_shift = 8 };
-};
-
-class __vmi_class_type_info : public __class_type_info {
-public:
-    ~__vmi_class_type_info() override;
-    unsigned int __flags;
-    unsigned int __base_count;
-    __base_class_type_info __base_info[1];
-    enum __flags_masks { __non_diamond_repeat_mask = 0x1, __diamond_shaped_mask = 0x2, __flags_unknown_mask = 0x10 };
-};
-
-class __pbase_type_info : public std::type_info {
-public:
-    ~__pbase_type_info() override;
-    unsigned int __flags;
-    const std::type_info* __pointee;
-    enum __masks { __const_mask = 0x1, __volatile_mask = 0x2, __restrict_mask = 0x4, __incomplete_mask = 0x8, __incomplete_class_mask = 0x10, __transaction_safe_mask = 0x20, __noexcept_mask = 0x40 };
-};
-
-class __pointer_type_info : public __pbase_type_info {
-public:
-    ~__pointer_type_info() override;
-};
-
-class __pointer_to_member_type_info : public __pbase_type_info {
-public:
-    ~__pointer_to_member_type_info() override;
-    const __class_type_info* __context;
-};
-
-class __function_type_info : public std::type_info {
-public:
-    ~__function_type_info() override;
-};
-
-}
 
 // libc++ does not implement std::atomic<std::shared_ptr<T>> (C++20). A small lock per object gives the same
 // observable behaviour; libstdc++ also locks internally.

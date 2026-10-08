@@ -113,6 +113,7 @@ void testClearState() {
     graphics.ClearContext();
     check(graphics.context == AgcDriver::InitialContextRegisters(), "CLEAR_STATE retained context registers");
     check(graphics.shader == shader && graphics.userConfig == userConfig, "CLEAR_STATE reset unrelated registers");
+    check(graphics.context.count(0x1b3) == 1 && graphics.context.at(0x1b3) == 0 && graphics.context.count(0x1b4) == 1 && graphics.context.at(0x1b4) == 0, "CLEAR_STATE left SPI_PS_INPUT_ENA/ADDR unset");
     graphics.context.emplace(0x10, 31);
     graphics.ClearContext();
     check(graphics.context == AgcDriver::InitialContextRegisters(), "repeated CLEAR_STATE retained context registers");
@@ -193,6 +194,14 @@ void testEndOfPipeInterrupts() {
     check(sceAgcDriverSubmitDcb(&packet) == 0, "plain release submit failed");
     AgcDriverWaitIdle_nid_postfix();
     check(owner->GetTriggeredEvents(events.data(), 2) == 0, "release without INT_SEL raised an interrupt");
+    alignas(8) static volatile std::uint64_t label = 0;
+    const auto labelAddress = reinterpret_cast<std::uintptr_t>(&label);
+    words = {0xc0064900, 0x528, (3u << 29u) | (3u << 24u) | (1u << 16u), static_cast<std::uint32_t>(labelAddress), static_cast<std::uint32_t>(static_cast<std::uint64_t>(labelAddress) >> 32u), 0x89abcdefu, 0x01234567u, 0};
+    check(sceAgcDriverSubmitDcb(&packet) == 0, "send-data release submit failed");
+    AgcDriverWaitIdle_nid_postfix();
+    check(label != 0, "send-data release did not write its label");
+    check(owner->GetTriggeredEvents(events.data(), 2) == 0, "release with INT_SEL send data after write confirm raised an interrupt");
+    words = {0xc0064900, 0, 1u << 24u, 0, 0, 0, 0, 0};
     check(sceAgcDriverDeleteEqEvent(eq, 0) == 0, "graphics event deletion failed");
     expectFailure([&] { sceAgcDriverDeleteEqEvent(eq, 0); });
     words[2] = 1u << 24u;
@@ -343,6 +352,48 @@ void testWaitFreeSubmissionBehindHeldOne() {
     submit(0x20, commands(writeData(&label, 1)));
     check(waitFor(&done, 1, "queue 0 never passed the wait a later submission of the held queue satisfies") < std::chrono::milliseconds(500), "queue 0's wait on a label stored behind a held submission was not released at once");
     check(other == 1, "the held submission did not run before the one behind it");
+    AgcDriverWaitIdle_nid_postfix();
+}
+
+void testMultiAcbs() {
+    alignas(64) static volatile std::uint32_t value = 0, done = 0, gate = 0;
+    check(sceAgcDriverSubmitMultiAcbs(0x20, nullptr, nullptr, 0) == 0, "empty multi-ACB submit failed");
+    auto write = writeData(&value, 1);
+    std::array<std::uint32_t*, 1> addresses{write.data()};
+    std::array<std::uint32_t, 1> sizes{static_cast<std::uint32_t>(write.size())};
+    expectFailure([&] { sceAgcDriverSubmitMultiAcbs(0x1f, addresses.data(), sizes.data(), 1); });
+    expectFailure([&] { sceAgcDriverSubmitMultiAcbs(0x58, addresses.data(), sizes.data(), 1); });
+    expectFailure([&] { sceAgcDriverSubmitMultiAcbs(0, addresses.data(), sizes.data(), 1); });
+    check(sceAgcDriverSubmitMultiAcbs(0, nullptr, nullptr, 0) == 0, "empty multi-ACB submit checked its queue");
+    expectFailure([&] { sceAgcDriverSubmitMultiAcbs(0x20, nullptr, sizes.data(), 1); });
+    expectFailure([&] { sceAgcDriverSubmitMultiAcbs(0x20, addresses.data(), nullptr, 1); });
+    check(value == 0, "a rejected multi-ACB submit ran a command buffer");
+    for (std::uint32_t queue : {0x20u, 0x57u}) {
+        value = 0;
+        done = 0;
+        auto first = writeData(&value, 1);
+        auto second = writeData(&value, 2);
+        auto third = writeData(&done, 1);
+        std::array<std::uint32_t*, 3> buffers{first.data(), second.data(), third.data()};
+        std::array<std::uint32_t, 3> lengths{static_cast<std::uint32_t>(first.size()), static_cast<std::uint32_t>(second.size()), static_cast<std::uint32_t>(third.size())};
+        check(sceAgcDriverSubmitMultiAcbs(queue, buffers.data(), lengths.data(), 3) == 0, "multi-ACB submit failed");
+        waitFor(&done, 1, "the last ACB of a multi-ACB submit never ran");
+        check(value == 2, "multi-ACB submit did not run its ACBs in order");
+        AgcDriverWaitIdle_nid_postfix();
+    }
+    done = 0;
+    value = 0;
+    auto wait = waitEqual(&gate, 1);
+    auto finish = writeData(&done, 1);
+    std::array<std::uint32_t*, 2> buffers{wait.data(), finish.data()};
+    std::array<std::uint32_t, 2> lengths{static_cast<std::uint32_t>(wait.size()), static_cast<std::uint32_t>(finish.size())};
+    check(sceAgcDriverSubmitMultiAcbs(0x21, buffers.data(), lengths.data(), 2) == 0, "waiting multi-ACB submit failed");
+    submit(0x21, commands(writeData(&value, 1)));
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    check(value == 0 && done == 0, "a later submission on the same compute queue overtook a multi-ACB submit");
+    gate = 1;
+    waitFor(&value, 1, "a submission queued behind a multi-ACB submit never ran");
+    check(done == 1, "a multi-ACB submit did not run before a later submission on its queue");
     AgcDriverWaitIdle_nid_postfix();
 }
 
@@ -508,6 +559,7 @@ int main() {
         testWideLabelStoredSinceSubmission();
         testWaitFreeSubmissionAfterEarlierQueue0Work();
         testWaitFreeSubmissionQueue0WaitsOn();
+        testMultiAcbs();
         testWaitFreeSubmissionBehindHeldOne();
         testWaitFreeSubmissionTheCpuWaitsFor();
         testMultiSubmissions();

@@ -510,7 +510,8 @@ __attribute__((visibility("default"))) void Aps5MacRunOnMainThread(void (*functi
     pthread_mutex_unlock(&mainThreadMutex);
 }
 
-__attribute__((visibility("default"))) int dl_iterate_phdr(int (*callback)(ProgramHeaderInfo*, std::size_t, void*), void* data) {
+// Called by the system libraries' dl_iterate_phdr (libc/src/specifics/macos/GuestImages.cpp).
+__attribute__((visibility("default"))) int Aps5LoaderIteratePhdr(int (*callback)(ProgramHeaderInfo*, std::size_t, void*), void* data) {
     for (const auto& module : modules) {
         // glibc reports the main executable with an empty name; callers rely on that to find it.
         ProgramHeaderInfo info{reinterpret_cast<std::uintptr_t>(module->base), module == modules.front() ? "" : module->path.c_str(), module->headers.data(), static_cast<std::uint16_t>(module->headers.size()), modules.size(), 0, module->tlsModuleId, nullptr};
