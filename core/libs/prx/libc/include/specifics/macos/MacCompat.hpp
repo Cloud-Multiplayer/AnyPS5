@@ -37,6 +37,7 @@ long Aps5MacGetdents64(int descriptor, void* buffer, std::size_t bytes);
 void* Aps5MacMmap(void* address, std::size_t bytes, int protection, int flags, int descriptor, off_t offset);
 
 int Aps5MacMprotect(void* address, std::size_t bytes, int protection);
+int Aps5MacMunmap(void* address, std::size_t bytes);
 // Write watch hooks (libc/src/specifics/macos/MacWriteWatch.inl). A watched page is write-protected, and a
 // system call writing into it would fail with EFAULT instead of faulting: GuestArena::HostWrite brackets
 // such calls with Begin/EndHostWrite.
@@ -77,6 +78,7 @@ const char* Aps5MacProcSelfMaps(void);
 #define mmap Aps5MacMmap
 #define fcntl Aps5MacFcntl
 #define mprotect Aps5MacMprotect
+#define munmap Aps5MacMunmap
 
 // Per-thread usage is not available through getrusage on macOS; process usage is reported instead.
 #ifndef RUSAGE_THREAD

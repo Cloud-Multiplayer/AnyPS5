@@ -13,6 +13,7 @@
 
 #undef mprotect
 #undef mmap
+#undef munmap
 
 constexpr std::uintptr_t PageBytes = 4096;
 
@@ -46,6 +47,11 @@ public:
             cursor = last;
         }
         const Lock lock(_lock);
+        // A page that is already watched may be write-protected by this watch right now, so the region
+        // lookup above saw it read-only. Its real protection is the one recorded for it.
+        forEachPage(begin, end, [&](std::uintptr_t page, std::uint8_t& state) {
+            pages[(page - begin) / PageBytes] = static_cast<std::uint8_t>(Dirty | (state & ProtectionMask));
+        });
         erase(begin, end);
         _ranges.emplace(begin, Range{end, std::move(pages)});
     }

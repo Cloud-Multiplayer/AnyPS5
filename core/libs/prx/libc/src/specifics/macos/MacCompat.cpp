@@ -3,6 +3,7 @@
 #include <sys/mman.h>
 #undef mmap
 #undef mprotect
+#undef munmap
 #undef fcntl
 
 #include <cstdarg>
@@ -34,6 +35,12 @@ int pthread_getattr_np(pthread_t thread, pthread_attr_t* attributes) {
 
 int sched_getcpu(void) { return 0; }
 
+int Aps5MacMunmap(void* address, std::size_t bytes) {
+    const int result = ::munmap(address, bytes);
+    if (result == 0) Aps5MacWatchProtectionChanged(address, bytes, PROT_NONE);
+    return result;
+}
+
 int Aps5MacMprotect(void* address, std::size_t bytes, int protection) {
     const int result = ::mprotect(address, bytes, protection);
     if (result == 0) Aps5MacWatchProtectionChanged(address, bytes, protection);
@@ -43,12 +50,17 @@ int Aps5MacMprotect(void* address, std::size_t bytes, int protection) {
 void* Aps5MacMmap(void* address, std::size_t bytes, int protection, int flags, int descriptor, off_t offset) {
     if ((flags & MAP_FIXED_NOREPLACE) == 0) {
         void* result = ::mmap(address, bytes, protection, flags, descriptor, offset);
-        // A fixed mapping replaces whatever was there, including a watch protection.
-        if (result != MAP_FAILED && (flags & MAP_FIXED) != 0) Aps5MacWatchProtectionChanged(result, bytes, protection);
+        // A new mapping replaces whatever the watch knew about these addresses, including its protection.
+        if (result != MAP_FAILED) Aps5MacWatchProtectionChanged(result, bytes, protection);
         return result;
     }
     void* result = ::mmap(address, bytes, protection, flags & ~(MAP_FIXED_NOREPLACE | MAP_FIXED), descriptor, offset);
-    if (result == MAP_FAILED || result == address) return result;
+    if (result == address) {
+        // New pages at an address the watch may still know from an earlier mapping.
+        Aps5MacWatchProtectionChanged(result, bytes, protection);
+        return result;
+    }
+    if (result == MAP_FAILED) return result;
     ::munmap(result, bytes);
     errno = EEXIST;
     return MAP_FAILED;
