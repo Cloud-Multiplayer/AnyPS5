@@ -123,6 +123,21 @@ IrProgram PrepareResourceProgram(const RecompileRequest& request) {
         embeddedFetch = embeddedFetchAnalyzer.Analyze(decoded, inputInfo.vertex->fetchAttribReg, inputInfo.vertex->fetchBufferReg, request.context.userDataBaseRegister, static_cast<std::uint32_t>(request.context.userData.size()), request.context.waveSize);
     }
     translateOptions.embeddedFetch = embeddedFetch.loads.empty() ? nullptr : &embeddedFetch;
+    if (std::getenv("APS5_TRACE_VS") != nullptr && stageKind == ShaderStageKind::Vertex && inputInfo.vertex != nullptr) {
+        const auto& vertex = *inputInfo.vertex;
+        std::fprintf(stderr, "[vs] code=0x%llx embedded=%d external=%d attribReg=%d bufferReg=%d resources=%d buffers=%d userDataBase=%u userData=%zu loads=%zu vertexOffsetSgpr=%d instanceOffsetSgpr=%d instructions=%zu\n",
+                     static_cast<unsigned long long>(request.shader.codeAddress), vertex.fetchEmbedded ? 1 : 0, vertex.fetchExternal ? 1 : 0, vertex.fetchAttribReg, vertex.fetchBufferReg, vertex.resourcesNum, vertex.buffersNum,
+                     request.context.userDataBaseRegister, request.context.userData.size(), embeddedFetch.loads.size(), embeddedFetch.vertexOffsetSgpr, embeddedFetch.instanceOffsetSgpr, decoded.instructions.size());
+        for (int index = 0; index < vertex.resourcesNum && index < ShaderVertexInputInfo::MaxResources; ++index)
+            std::fprintf(stderr, "[vs]   resource %d: %08x %08x %08x %08x\n", index, vertex.resources[index].fields[0], vertex.resources[index].fields[1], vertex.resources[index].fields[2], vertex.resources[index].fields[3]);
+        for (const auto& load : embeddedFetch.loads) std::fprintf(stderr, "[vs]   load pc=%u attribute=%d components=%u\n", load.programCounter, load.attributeId, load.componentCount);
+        for (std::size_t n = 0; n < decoded.instructions.size() && n < 140; ++n) {
+            const auto& i = decoded.instructions[n];
+            std::fprintf(stderr, "[vs]   pc=%-4u op=%-4d fam=%-2d dst=%d:%u src0=%d:%u/%u src1=%d:%u/%u src2=%d:%u/%u mem=%u\n", i.programCounter, static_cast<int>(i.op), static_cast<int>(i.family),
+                         static_cast<int>(i.destination.kind), i.destination.reg, static_cast<int>(i.source0.kind), i.source0.reg, i.source0.value,
+                         static_cast<int>(i.source1.kind), i.source1.reg, i.source1.value, static_cast<int>(i.source2.kind), i.source2.reg, i.source2.value, i.memoryOffset);
+        }
+    }
 
     auto program = translator.Translate(decoded, cfg, translateOptions);
     // Debug aid: APS5_DUMP_IR=<hex code address> (or "all") prints the program after each front-end pass.

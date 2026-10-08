@@ -230,6 +230,10 @@ void Driver::Submit(const Packet* packet, std::uint32_t queue) {
         ++accepted;
     }
     changed.notify_all();
+    // Debug aid: APS5_SYNC_SUBMIT=1 returns to the guest only after the worker has executed the submission,
+    // which tells a guest that reuses its memory too early apart from a driver that reads it wrong.
+    static const bool syncSubmit = std::getenv("APS5_SYNC_SUBMIT") != nullptr;
+    if (syncSubmit) WaitIdle();
 }
 
 void Driver::SuspendPoint() {
