@@ -1,4 +1,8 @@
 #include "prx/libc/include/general/ProcPaths.hpp"
+#if defined(__APPLE__)
+#include <mach/mach.h>
+#include <mach/mach_vm.h>
+#endif
 #include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "ThreadOwned.hpp"
@@ -534,6 +538,28 @@ bool describePages(std::uintptr_t address, std::size_t bytes, Emit&& emit) {
         }
         const auto next = std::min(end, regionEnd);
         if (!emit(PageRun{cursor, next, readable, writable})) return true;
+        cursor = next;
+#elif defined(__APPLE__)
+        // One region lookup per run. The Linux path below reads the whole address-space listing, which on
+        // macOS would have to be generated for every query.
+        mach_vm_address_t regionAddress = cursor;
+        mach_vm_size_t regionSize = 0;
+        vm_region_basic_info_data_64_t region{};
+        mach_msg_type_number_t regionCount = VM_REGION_BASIC_INFO_COUNT_64;
+        mach_port_t regionObject = MACH_PORT_NULL;
+        if (mach_vm_region(mach_task_self(), &regionAddress, &regionSize, VM_REGION_BASIC_INFO_64, reinterpret_cast<vm_region_info_t>(&region), &regionCount, &regionObject) != KERN_SUCCESS) {
+            static_cast<void>(emit(PageRun{cursor, end, false, false}));
+            return true;
+        }
+        if (regionAddress > cursor) {
+            const auto gapEnd = std::min<std::uintptr_t>(end, regionAddress);
+            if (!emit(PageRun{cursor, gapEnd, false, false})) return true;
+            cursor = gapEnd;
+            continue;
+        }
+        const auto next = std::min<std::uintptr_t>(end, regionAddress + regionSize);
+        const bool readable = (region.protection & VM_PROT_READ) != 0;
+        if (!emit(PageRun{cursor, next, readable, readable && (region.protection & VM_PROT_WRITE) != 0})) return true;
         cursor = next;
 #else
         std::ifstream maps(APS5_PROC_SELF_MAPS);

@@ -39,6 +39,14 @@ void* Aps5MacMmap(void* address, std::size_t bytes, int protection, int flags, i
 #define MFD_CLOEXEC 1u
 int memfd_create(const char* name, unsigned int flags);
 
+// Provided by core/macos/loader: queues a task for the process main thread, the only thread AppKit accepts
+// window and event work on. Returns immediately.
+void Aps5MacRunOnMainThread(void (*function)(void*), void* context);
+
+// Vulkan implementation to load: SDL_VULKAN_LIBRARY when set (the loader points it at the MoltenVK beside the
+// system libraries), otherwise the MoltenVK dylib by name.
+const char* Aps5MacVulkanLibrary(void);
+
 // Writes the address space in /proc/self/maps format to a temporary file and returns its path.
 const char* Aps5MacProcSelfMaps(void);
 

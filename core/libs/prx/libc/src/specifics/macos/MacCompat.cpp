@@ -85,6 +85,11 @@ long Aps5MacGetdents64(int descriptor, void* buffer, std::size_t bytes) {
     return static_cast<long>(written);
 }
 
+const char* Aps5MacVulkanLibrary(void) {
+    const char* configured = std::getenv("SDL_VULKAN_LIBRARY");
+    return configured != nullptr && configured[0] != '\0' ? configured : "libMoltenVK.dylib";
+}
+
 const char* Aps5MacProcSelfMaps(void) {
     static std::mutex mutex;
     static std::string path;

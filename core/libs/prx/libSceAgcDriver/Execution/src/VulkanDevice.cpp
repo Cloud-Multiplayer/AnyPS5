@@ -587,7 +587,11 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window) : state(std::make_u
 #ifdef _WIN32
     state->library = LoadLibraryA("vulkan-1.dll");
 #else
+#if defined(__APPLE__)
+    state->library = dlopen(Aps5MacVulkanLibrary(), RTLD_NOW);
+#else
     state->library = dlopen("libvulkan.so.1", RTLD_NOW);
+#endif
 #endif
     if (state->library == nullptr) {
         throw std::runtime_error("Vulkan loader: failed to open the ICD library");
@@ -601,7 +605,11 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window) : state(std::make_u
 #ifdef _WIN32
     state->library = SDL_LoadObject("vulkan-1.dll");
 #else
+#if defined(__APPLE__)
+    state->library = SDL_LoadObject(Aps5MacVulkanLibrary());
+#else
     state->library = SDL_LoadObject("libvulkan.so.1");
+#endif
 #endif
     if (state->library == nullptr) {
         throw std::runtime_error(std::string("Vulkan loader: ") + SDL_GetError());

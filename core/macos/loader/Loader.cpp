@@ -8,6 +8,7 @@
 #include "HostSymbols.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <cstdint>
 #include <cstdio>
@@ -25,6 +26,9 @@
 #include <dlfcn.h>
 #include <execinfo.h>
 #include <pthread.h>
+#include <signal.h>
+#include <sys/time.h>
+#include <sys/ucontext.h>
 #include <pthread/introspection.h>
 #include <sys/mman.h>
 #include <unistd.h>
@@ -119,9 +123,15 @@ void AttachThread() {
     pthread_setspecific(stackGuardKey, nullptr);
 }
 
+void ProfileTrackThread(pthread_t thread, bool alive);
+
 pthread_introspection_hook_t previousThreadHook = nullptr;
 void ThreadHook(unsigned event, pthread_t thread, void* address, std::size_t size) {
-    if (event == PTHREAD_INTROSPECTION_THREAD_START && pthread_equal(thread, pthread_self())) AttachThread();
+    if (event == PTHREAD_INTROSPECTION_THREAD_START && pthread_equal(thread, pthread_self())) {
+        AttachThread();
+        ProfileTrackThread(thread, true);
+    }
+    if (event == PTHREAD_INTROSPECTION_THREAD_TERMINATE) ProfileTrackThread(thread, false);
     if (previousThreadHook != nullptr) previousThreadHook(event, thread, address, size);
 }
 
@@ -308,15 +318,39 @@ void Protect(Module& module) {
 
 [[noreturn]] void Enter(void* entry, char** arguments, int count) {
     // The entry stub takes the address of a System V process stack image (argc, argv, envp, auxv) in RSP.
-    static std::uint64_t stack[0x40000];
-    auto* top = stack + std::size(stack) - 16;
-    std::vector<std::uint64_t> image{static_cast<std::uint64_t>(count)};
-    for (int i = 0; i < count; ++i) image.push_back(reinterpret_cast<std::uint64_t>(arguments[i]));
-    image.insert(image.end(), {0, 0, 0, 0});
-    top -= AlignUp(image.size(), 2);
-    std::copy(image.begin(), image.end(), top);
-    __asm__ volatile("movq %0, %%rsp\n xorl %%ebp, %%ebp\n jmpq *%1" : : "r"(top), "r"(entry) : "memory");
+    // The image lives on this thread's own stack, so the guest keeps running within the stack bounds the
+    // native libraries query for the thread.
+    alignas(16) std::uint64_t image[64] = {};
+    if (count > 56) Fail("too many arguments");
+    image[0] = static_cast<std::uint64_t>(count);
+    for (int i = 0; i < count; ++i) image[1 + i] = reinterpret_cast<std::uint64_t>(arguments[i]);
+    __asm__ volatile("movq %0, %%rsp\n xorl %%ebp, %%ebp\n jmpq *%1" : : "r"(&image[0]), "r"(entry) : "memory");
     __builtin_unreachable();
+}
+
+// AppKit only accepts window and event work on the process main thread, and the guest creates its window
+// from a thread of its own. The guest therefore runs on a second thread and the main thread serves the
+// tasks the native libraries hand it.
+struct MainThreadTask {
+    void (*function)(void*);
+    void* context;
+};
+pthread_mutex_t mainThreadMutex = PTHREAD_MUTEX_INITIALIZER;
+pthread_cond_t mainThreadChanged = PTHREAD_COND_INITIALIZER;
+std::vector<MainThreadTask> mainThreadTasks;
+
+struct GuestStart {
+    Module* executable;
+    char** arguments;
+    int count;
+};
+
+void* GuestMain(void* data) {
+    const auto start = *static_cast<GuestStart*>(data);
+    for (std::size_t i = modules.size(); i-- > 1;)
+        if (const auto initializer = modules[i]->Tag(DtInit); initializer != 0) reinterpret_cast<void (*)()>(modules[i]->base + initializer)();
+    if (verbose) std::fprintf(stderr, "aps5-run: entering %s at %p\n", start.executable->path.filename().c_str(), static_cast<void*>(start.executable->base + start.executable->entry));
+    Enter(start.executable->base + start.executable->entry, start.arguments, start.count);
 }
 
 }
@@ -343,6 +377,15 @@ struct ProgramHeaderInfo {
 }
 
 extern "C" {
+
+// Queues a task for the process main thread and returns immediately. A task may run for the rest of the
+// process lifetime (the presentation loop does).
+__attribute__((visibility("default"))) void Aps5MacRunOnMainThread(void (*function)(void*), void* context) {
+    pthread_mutex_lock(&mainThreadMutex);
+    mainThreadTasks.push_back({function, context});
+    pthread_cond_signal(&mainThreadChanged);
+    pthread_mutex_unlock(&mainThreadMutex);
+}
 
 __attribute__((visibility("default"))) int dl_iterate_phdr(int (*callback)(ProgramHeaderInfo*, std::size_t, void*), void* data) {
     for (const auto& module : modules) {
@@ -402,19 +445,122 @@ namespace {
 }
 }
 
+namespace {
+// APS5_LOADER_PROFILE=<seconds>: wall-clock sampling profiler. A sampler thread signals every thread in turn
+// and the handler records where it was, so blocking calls show up as well as computation. External samplers
+// cannot walk a Rosetta-translated process.
+constexpr std::size_t ProfileCapacity = 1 << 19;
+struct ProfileSample {
+    std::uintptr_t pc;
+    pthread_t thread;
+};
+ProfileSample profileSamples[ProfileCapacity];
+std::atomic<std::size_t> profileCount{0};
+pthread_mutex_t profileThreadsMutex = PTHREAD_MUTEX_INITIALIZER;
+std::vector<pthread_t> profileThreads;
+std::atomic<bool> profiling{false};
+
+void ProfileSignal(int, siginfo_t*, void* context) {
+    const auto index = profileCount.fetch_add(1, std::memory_order_relaxed);
+    if (index < ProfileCapacity) profileSamples[index] = {static_cast<ucontext_t*>(context)->uc_mcontext->__ss.__rip, pthread_self()};
+}
+
+void ProfileTrackThread(pthread_t thread, bool alive) {
+    if (!profiling.load(std::memory_order_relaxed)) return;
+    pthread_mutex_lock(&profileThreadsMutex);
+    if (alive) profileThreads.push_back(thread);
+    else profileThreads.erase(std::remove(profileThreads.begin(), profileThreads.end(), thread), profileThreads.end());
+    pthread_mutex_unlock(&profileThreadsMutex);
+}
+
+std::string ProfileSymbol(std::uintptr_t pc) {
+    for (const auto& module : modules)
+        if (pc >= reinterpret_cast<std::uintptr_t>(module->base) && pc < reinterpret_cast<std::uintptr_t>(module->base) + module->span) {
+            char text[32];
+            std::snprintf(text, sizeof(text), "+0x%zx", static_cast<std::size_t>((pc - reinterpret_cast<std::uintptr_t>(module->base)) & ~std::uintptr_t{0xfff}));
+            return "guest " + module->path.filename().string() + text;
+        }
+    Dl_info info{};
+    if (dladdr(reinterpret_cast<void*>(pc), &info) != 0) return std::filesystem::path(info.dli_fname).filename().string() + " " + (info.dli_sname != nullptr ? info.dli_sname : "?");
+    return "?";
+}
+
+void* ProfileSampler(void* data) {
+    const auto seconds = static_cast<unsigned>(reinterpret_cast<std::uintptr_t>(data));
+    const auto self = pthread_self();
+    for (unsigned tick = 0; tick < seconds * 500; ++tick) {
+        usleep(2000);
+        pthread_mutex_lock(&profileThreadsMutex);
+        for (const auto thread : profileThreads)
+            if (!pthread_equal(thread, self)) pthread_kill(thread, SIGPROF);
+        pthread_mutex_unlock(&profileThreadsMutex);
+    }
+    profiling = false;
+    usleep(50000);
+    const auto total = std::min(profileCount.load(), ProfileCapacity);
+    std::unordered_map<pthread_t, std::unordered_map<std::string, std::size_t>> byThread;
+    std::unordered_map<pthread_t, std::size_t> threadTotals;
+    for (std::size_t i = 0; i < total; ++i) {
+        ++byThread[profileSamples[i].thread][ProfileSymbol(profileSamples[i].pc)];
+        ++threadTotals[profileSamples[i].thread];
+    }
+    std::fprintf(stderr, "aps5-run profile: %zu samples, %zu threads\n", total, byThread.size());
+    for (const auto& [thread, counts] : byThread) {
+        std::vector<std::pair<std::size_t, std::string>> sorted;
+        for (const auto& [name, hits] : counts) sorted.emplace_back(hits, name);
+        std::sort(sorted.rbegin(), sorted.rend());
+        // A thread that only ever waits in one place is not interesting.
+        if (sorted.empty() || sorted[0].first * 100 >= threadTotals[thread] * 97) continue;
+        char name[64] = "";
+        pthread_getname_np(thread, name, sizeof(name));
+        std::fprintf(stderr, " thread %p \"%s\" (%zu samples)\n", static_cast<void*>(thread), name, threadTotals[thread]);
+        for (std::size_t i = 0; i < std::min<std::size_t>(14, sorted.size()); ++i) std::fprintf(stderr, "  %5.1f%%  %s\n", 100.0 * sorted[i].first / threadTotals[thread], sorted[i].second.c_str());
+    }
+    return nullptr;
+}
+
+void StartProfile(unsigned seconds) {
+    struct sigaction action {};
+    action.sa_sigaction = &ProfileSignal;
+    action.sa_flags = SA_SIGINFO | SA_RESTART;
+    sigaction(SIGPROF, &action, nullptr);
+    profiling = true;
+    ProfileTrackThread(pthread_self(), true);
+    pthread_t sampler;
+    pthread_create(&sampler, nullptr, &ProfileSampler, reinterpret_cast<void*>(static_cast<std::uintptr_t>(seconds)));
+}
+}
+
 int main(int count, char** arguments) {
     verbose = std::getenv("APS5_LOADER_VERBOSE") != nullptr;
     std::set_terminate(&ReportTermination);
     if (count < 2) Fail("usage: aps5-run <relinked app.elf> [arguments]");
     if (pthread_key_create(&threadPointerKey, nullptr) != 0 || pthread_key_create(&stackGuardKey, nullptr) != 0) Fail("cannot create thread-specific slots");
+    // SDL and the graphics driver load the Vulkan implementation named here. MoltenVK ships beside the system
+    // libraries; an explicit setting wins.
+    if (const auto bundled = std::filesystem::absolute(arguments[1]).parent_path() / "libs" / "libMoltenVK.dylib"; std::filesystem::exists(bundled)) setenv("SDL_VULKAN_LIBRARY", bundled.c_str(), 0);
     auto* executable = Load(std::filesystem::absolute(arguments[1]));
     for (auto& module : modules) Relocate(*module);
     for (auto& module : modules) Protect(*module);
     AttachThread();
     previousThreadHook = pthread_introspection_hook_install(&ThreadHook);
-    for (std::size_t i = modules.size(); i-- > 1;)
-        if (const auto initializer = modules[i]->Tag(DtInit); initializer != 0) reinterpret_cast<void (*)()>(modules[i]->base + initializer)();
     if (verbose) std::fprintf(stderr, "aps5-run: %zu imports have no native implementation\n", HostSymbols::TrapCount());
-    if (verbose) std::fprintf(stderr, "aps5-run: entering %s at %p\n", executable->path.filename().c_str(), static_cast<void*>(executable->base + executable->entry));
-    Enter(executable->base + executable->entry, arguments + 1, count - 1);
+
+    if (const char* seconds = std::getenv("APS5_LOADER_PROFILE")) StartProfile(static_cast<unsigned>(std::max(1, std::atoi(seconds))));
+    static GuestStart start;
+    start = {executable, arguments + 1, count - 1};
+    pthread_attr_t attributes;
+    pthread_attr_init(&attributes);
+    pthread_attr_setstacksize(&attributes, std::size_t{64} << 20);
+    pthread_t guest;
+    if (pthread_create(&guest, &attributes, &GuestMain, &start) != 0) Fail("cannot create the guest main thread");
+    pthread_setname_np("aps5-run host main");
+    for (;;) {
+        pthread_mutex_lock(&mainThreadMutex);
+        while (mainThreadTasks.empty()) pthread_cond_wait(&mainThreadChanged, &mainThreadMutex);
+        const auto task = mainThreadTasks.front();
+        mainThreadTasks.erase(mainThreadTasks.begin());
+        pthread_mutex_unlock(&mainThreadMutex);
+        task.function(task.context);
+    }
 }

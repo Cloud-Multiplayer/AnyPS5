@@ -110,6 +110,7 @@ void LoadLibrary(const std::filesystem::path& directory, const std::string& name
         for (std::uint32_t i = 0; i < _dyld_image_count(); ++i) {
             const std::filesystem::path image = _dyld_get_image_name(i);
             if (image.parent_path() != directory && image.parent_path() != resolved) continue;
+            if (image.extension() != ".prx") continue;
             if ((pass == 0) != (image.filename() == name)) continue;
             auto library = image.filename().string();
             if (const auto extension = library.rfind(".prx"); extension != std::string::npos) library.resize(extension);
