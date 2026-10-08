@@ -61,37 +61,34 @@ int memfd_create(const char*, unsigned int) {
 }
 
 long Aps5MacGetdents64(int descriptor, void* buffer, std::size_t bytes) {
-    // One host record becomes one Linux record of at most the same size plus padding, so half the buffer is
-    // read and converted into the other half's worth of output.
+    // A converted record is never larger than the host record it comes from (19-byte header against 21), so
+    // reading at most as many host bytes as the caller has room for means every entry read is delivered.
+    // That matters because macOS does not report a usable seek offset per entry (d_seekoff is zero on APFS):
+    // the only position that can be resumed from is the end of what was read, and that is what d_off holds
+    // for every entry.
     char host[8192];
-    const auto start = ::lseek(descriptor, 0, SEEK_CUR);
-    off_t position = 0;
-    const auto read = __getdirentries64(descriptor, host, sizeof(host), &position);
+    const std::size_t request = bytes < sizeof(host) ? bytes : sizeof(host);
+    off_t start = 0;
+    const auto read = __getdirentries64(descriptor, host, request, &start);
     if (read <= 0) return read;
+    const auto resume = ::lseek(descriptor, 0, SEEK_CUR);
     std::size_t written = 0;
-    off_t consumed = start;
     for (ssize_t offset = 0; offset < read;) {
         const auto* entry = reinterpret_cast<const struct dirent*>(host + offset);
         if (entry->d_reclen == 0) break;
         const std::size_t length = (offsetof(dirent64, d_name) + entry->d_namlen + 1 + 7) & ~std::size_t{7};
         if (written + length > bytes) {
-            // The remaining host records do not fit: resume from the first one not delivered.
-            ::lseek(descriptor, consumed, SEEK_SET);
-            if (written == 0) {
-                errno = EINVAL;
-                return -1;
-            }
-            return static_cast<long>(written);
+            errno = EINVAL;
+            return -1;
         }
         auto* out = reinterpret_cast<dirent64*>(static_cast<char*>(buffer) + written);
         out->d_ino = entry->d_ino;
-        out->d_off = static_cast<std::int64_t>(entry->d_seekoff);
+        out->d_off = static_cast<std::int64_t>(resume);
         out->d_reclen = static_cast<unsigned short>(length);
         out->d_type = entry->d_type;
         std::memcpy(out->d_name, entry->d_name, entry->d_namlen);
         out->d_name[entry->d_namlen] = '\0';
         written += length;
-        consumed = static_cast<off_t>(entry->d_seekoff);
         offset += entry->d_reclen;
     }
     return static_cast<long>(written);

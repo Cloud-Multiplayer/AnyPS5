@@ -430,7 +430,9 @@ int APS5_VABI sceKernelGetdirentries(int fd, char* buf, int nbytes, int64_t* bas
     if (basep != nullptr) *basep = static_cast<int64_t>(base);
     std::vector<char> host(static_cast<std::size_t>(nbytes) < 4096 ? 4096 : static_cast<std::size_t>(nbytes));
 #if defined(__APPLE__)
-    const auto read = Aps5MacGetdents64(fd, host.data(), host.size());
+    // No more than the guest buffer holds: entries read but not delivered could not be resumed from, see
+    // Aps5MacGetdents64.
+    const auto read = Aps5MacGetdents64(fd, host.data(), static_cast<std::size_t>(nbytes));
 #else
     const auto read = ::syscall(SYS_getdents64, fd, host.data(), host.size());
 #endif
