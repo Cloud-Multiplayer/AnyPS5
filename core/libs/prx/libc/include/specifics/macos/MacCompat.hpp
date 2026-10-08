@@ -36,11 +36,12 @@ long Aps5MacGetdents64(int descriptor, void* buffer, std::size_t bytes);
 void* Aps5MacMmap(void* address, std::size_t bytes, int protection, int flags, int descriptor, off_t offset);
 
 int Aps5MacMprotect(void* address, std::size_t bytes, int protection);
-// Write watch hooks (libc/src/specifics/macos/MacWriteWatch.inl). WillWrite must precede a system call that
-// writes into memory the guest can reach: a watched page is write-protected and the kernel would fail with
-// EFAULT instead of faulting.
+// Write watch hooks (libc/src/specifics/macos/MacWriteWatch.inl). A watched page is write-protected, and a
+// system call writing into it would fail with EFAULT instead of faulting: GuestArena::HostWrite brackets
+// such calls with Begin/EndHostWrite.
 void Aps5MacWatchProtectionChanged(void* address, std::size_t bytes, int protection);
-void Aps5MacWillWrite(void* address, std::size_t bytes);
+void Aps5MacBeginHostWrite(void* address, std::size_t bytes);
+void Aps5MacEndHostWrite(void* address, std::size_t bytes);
 // Protection the guest set on a watched page (PROT_* bits), or -1 when the address is not watched. A watched
 // page is really read-only between a collection and the next write, so code that asks the kernel for a
 // page's protection has to ask here first. runEnd receives the end of the run sharing the answer, at most

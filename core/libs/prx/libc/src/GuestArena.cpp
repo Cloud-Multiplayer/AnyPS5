@@ -411,6 +411,9 @@ bool GuestArenaWriteWatched_nid_postfix() {
 bool GuestArenaBeginHostWrite_nid_postfix(void* pointer, std::size_t bytes) {
 #ifdef _WIN32
     return WindowsMappings::Get().BeginHostWrite(reinterpret_cast<std::uintptr_t>(pointer), bytes);
+#elif defined(__APPLE__)
+    Aps5MacBeginHostWrite(pointer, bytes);
+    return true;
 #else
     (void)pointer;
     (void)bytes;
@@ -421,6 +424,8 @@ bool GuestArenaBeginHostWrite_nid_postfix(void* pointer, std::size_t bytes) {
 void GuestArenaEndHostWrite_nid_postfix(void* pointer, std::size_t bytes) {
 #ifdef _WIN32
     WindowsMappings::Get().EndHostWrite(reinterpret_cast<std::uintptr_t>(pointer), bytes);
+#elif defined(__APPLE__)
+    Aps5MacEndHostWrite(pointer, bytes);
 #else
     (void)pointer;
     (void)bytes;

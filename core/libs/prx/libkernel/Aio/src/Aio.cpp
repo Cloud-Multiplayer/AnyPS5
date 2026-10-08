@@ -78,9 +78,6 @@ std::int64_t NativePread(std::int32_t fd, void* buf, std::size_t nbyte, std::int
     errno = error;
     return result;
 #else
-#if defined(__APPLE__)
-    Aps5MacWillWrite(buf, nbyte);
-#endif
     return static_cast<std::int64_t>(::pread(fd, buf, nbyte, static_cast<off_t>(offset)));
 #endif
 }

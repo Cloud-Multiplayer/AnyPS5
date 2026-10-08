@@ -69,9 +69,6 @@ static std::int64_t NativeLseek(int fd, std::int64_t offset, int whence) {
     return ::lseek(fd, static_cast<off_t>(offset), whence);
 }
 static std::int64_t NativeRead(int fd, void* buf, std::size_t n) {
-#if defined(__APPLE__)
-    Aps5MacWillWrite(buf, n);
-#endif
     return ::read(fd, buf, n);
 }
 static std::int64_t NativeWrite(int fd, const void* buf, std::size_t n) {

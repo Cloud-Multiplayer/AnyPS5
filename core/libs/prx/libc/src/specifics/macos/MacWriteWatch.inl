@@ -6,8 +6,8 @@
 // again.
 //
 // Two things follow from using real page protection:
-// - A system call that writes into a protected page fails with EFAULT instead of faulting. Callers that hand
-//   watched memory to the kernel call Aps5MacWillWrite first.
+// - A system call that writes into a protected page fails with EFAULT instead of faulting. GuestArena::HostWrite,
+//   which already brackets such calls for the Windows write watch, lifts the protection for their duration.
 // - mprotect and mmap on watched pages would silently drop or fight the protection. MacCompat routes both
 //   through Aps5MacWatchProtectionChanged so the watch knows the protection the guest asked for.
 
@@ -77,9 +77,12 @@ public:
             // handler takes: a write that lands in between waits, then records the page again.
             forEachPage(begin, end, [&](std::uintptr_t page, std::uint8_t& state) {
                 if ((state & Dirty) == 0) return;
-                state &= static_cast<std::uint8_t>(~Dirty);
                 if (!runs.empty() && runs.back().second == page) runs.back().second = page + PageBytes;
                 else runs.emplace_back(page, page + PageBytes);
+                // A page a system call is writing right now is reported but stays written and writable.
+                for (const auto& [first, last] : _hostWrites)
+                    if (page >= first && page < last) return;
+                state &= static_cast<std::uint8_t>(~Dirty);
                 if ((state & PROT_WRITE) != 0) state |= Armed;
             });
             for (const auto& [first, last] : runs) protectArmed(first, last);
@@ -98,16 +101,28 @@ public:
         forEachPage(begin, end, [&](std::uintptr_t, std::uint8_t& state) { state = static_cast<std::uint8_t>(Dirty | (protection & ProtectionMask)); });
     }
 
-    // Native code is about to pass this memory to a system call that writes it.
-    void WillWrite(std::uintptr_t begin, std::uintptr_t end) {
+    // Native code is about to pass this memory to a system call that writes it. Until EndHostWrite the
+    // pages stay unprotected and count as written, so a collection on another thread cannot protect them
+    // again in the middle of the call.
+    void BeginHostWrite(std::uintptr_t begin, std::uintptr_t end) {
         if (!_available || end <= begin) return;
         begin &= ~(PageBytes - 1);
         end = (end + PageBytes - 1) & ~(PageBytes - 1);
         const Lock lock(_lock);
+        _hostWrites.emplace_back(begin, end);
         forEachPage(begin, end, [&](std::uintptr_t page, std::uint8_t& state) {
             if ((state & Armed) != 0) ::mprotect(reinterpret_cast<void*>(page), PageBytes, state & ProtectionMask);
             state = static_cast<std::uint8_t>((state & ProtectionMask) | Dirty);
         });
+    }
+
+    void EndHostWrite(std::uintptr_t begin, std::uintptr_t end) {
+        if (!_available || end <= begin) return;
+        begin &= ~(PageBytes - 1);
+        end = (end + PageBytes - 1) & ~(PageBytes - 1);
+        const Lock lock(_lock);
+        const auto found = std::find(_hostWrites.begin(), _hostWrites.end(), std::pair{begin, end});
+        if (found != _hostWrites.end()) _hostWrites.erase(found);
     }
 
     // Protection the guest set on a watched page, which differs from the real one while the page is
@@ -270,6 +285,7 @@ private:
     bool _available = false;
     std::atomic_flag _lock = ATOMIC_FLAG_INIT;
     std::map<std::uintptr_t, Range> _ranges;
+    std::vector<std::pair<std::uintptr_t, std::uintptr_t>> _hostWrites;
     struct sigaction _previousBus {};
     struct sigaction _previousSegv {};
 };
@@ -290,9 +306,14 @@ int Aps5MacWatchLogicalProtection(std::uintptr_t address, std::uintptr_t limit, 
     return GuestWriteWatch::Watch::Get().LogicalProtection(address, limit, runEnd);
 }
 
-void Aps5MacWillWrite(void* address, std::size_t bytes) {
+void Aps5MacBeginHostWrite(void* address, std::size_t bytes) {
     const auto begin = reinterpret_cast<std::uintptr_t>(address);
-    GuestWriteWatch::Watch::Get().WillWrite(begin, begin + bytes);
+    GuestWriteWatch::Watch::Get().BeginHostWrite(begin, begin + bytes);
+}
+
+void Aps5MacEndHostWrite(void* address, std::size_t bytes) {
+    const auto begin = reinterpret_cast<std::uintptr_t>(address);
+    GuestWriteWatch::Watch::Get().EndHostWrite(begin, begin + bytes);
 }
 
 }
