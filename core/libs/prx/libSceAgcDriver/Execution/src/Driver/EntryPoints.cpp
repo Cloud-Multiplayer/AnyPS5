@@ -1,3 +1,6 @@
+#include <stdexcept>
+#include <cstdlib>
+#include <cstdio>
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
 #include <mutex>
 
@@ -110,13 +113,36 @@ extern "C" void AgcDriverReportFailure_nid_postfix(std::exception_ptr error) {
     AgcDriver::ReportFailure(error);
 }
 
+namespace {
+// Resolving an ABI ahead of the draw is preparation. On macOS a shader the host cannot translate fails here
+// (see PacketExecution.cpp, ToleratesFailedWork): it is left unprepared, and a draw that needs it is skipped.
+template <typename TWork>
+void PrepareAhead(const char* what, TWork&& work) {
+#ifdef __APPLE__
+    static const bool strict = std::getenv("APS5_STRICT_DRAWS") != nullptr;
+    if (strict) return work();
+    try {
+        work();
+    } catch (const ProcessShutdown&) {
+        throw;
+    } catch (const std::runtime_error& error) {
+        static const bool trace = std::getenv("APS5_TRACE_SHADER_ABI") != nullptr;
+        if (trace) std::fprintf(stderr, "[shader-abi] %s not prepared ahead: %.160s\n", what, error.what());
+    }
+#else
+    static_cast<void>(what);
+    work();
+#endif
+}
+}
+
 extern "C" void AgcDriverResolveShaderAbi_nid_postfix(const Shader* shader, std::span<const ShaderRegister> context, std::span<const ShaderRegister> primitive) {
-    AgcDriver::DriverDetail::Driver::Get().ResolveShaderAbi(shader, context, primitive);
+    PrepareAhead("shader", [&] { AgcDriver::DriverDetail::Driver::Get().ResolveShaderAbi(shader, context, primitive); });
 }
 
 extern "C" void AgcDriverResolveGraphicsAbi_nid_postfix(const Shader* vertex, const Shader* pixel, std::uint32_t primitiveType) {
-    AgcDriver::DriverDetail::Driver::Get().ResolveGraphicsAbi(vertex, pixel, primitiveType);
+    PrepareAhead("shader pair", [&] { AgcDriver::DriverDetail::Driver::Get().ResolveGraphicsAbi(vertex, pixel, primitiveType); });
 }
 extern "C" void AgcDriverResolveGraphicsStagesAbi_nid_postfix(std::span<const Shader* const> stages, std::span<const ShaderRegister> context, std::span<const ShaderRegister> primitive) {
-    AgcDriver::DriverDetail::Driver::Get().ResolveGraphicsStagesAbi(stages, context, primitive);
+    PrepareAhead("shader stages", [&] { AgcDriver::DriverDetail::Driver::Get().ResolveGraphicsStagesAbi(stages, context, primitive); });
 }

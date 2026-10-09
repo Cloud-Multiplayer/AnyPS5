@@ -110,7 +110,14 @@ ShaderPreparationTransaction::ShaderPreparationTransaction() {
 }
 
 ShaderPreparationTransaction::~ShaderPreparationTransaction() {
+#ifdef __APPLE__
+    // A nested preparation that failed was reported and dropped by its caller (EntryPoints.cpp,
+    // PrepareAhead); it does not undo what the enclosing preparation did for other shaders.
+    static const bool strict = std::getenv("APS5_STRICT_DRAWS") != nullptr;
+    if (!committed && (strict || state != nullptr)) root->failed = true;
+#else
     if (!committed) root->failed = true;
+#endif
     if (state != nullptr) State::active = nullptr;
 }
 
@@ -307,7 +314,28 @@ void BuildRegisteredAbiKey(const QueueState& state, const VulkanDevice& device, 
     }
 }
 
+std::vector<PreparedShaders::Entry> PrepareRegisteredStrict(const ShaderSnapshot& snapshot, const VulkanDevice& device, const QueueState& state, bool registration);
+
+// On macOS a shader the host cannot translate is left unprepared instead of ending the title (see
+// PacketExecution.cpp, ToleratesFailedWork). The failure must not leave this function: the preparation
+// transactions around it treat an exception as fatal for every shader prepared with it.
 std::vector<PreparedShaders::Entry> PrepareRegistered(const ShaderSnapshot& snapshot, const VulkanDevice& device, const QueueState& state, bool registration) {
+#ifdef __APPLE__
+    static const bool strict = std::getenv("APS5_STRICT_DRAWS") != nullptr;
+    if (strict) return PrepareRegisteredStrict(snapshot, device, state, registration);
+    try {
+        return PrepareRegisteredStrict(snapshot, device, state, registration);
+    } catch (const std::runtime_error& error) {
+        static const bool trace = std::getenv("APS5_TRACE_SHADER_ABI") != nullptr;
+        if (trace) std::fprintf(stderr, "[shader-abi] type=%u code=0x%llx not prepared: %.160s\n", static_cast<unsigned>(snapshot.type), static_cast<unsigned long long>(snapshot.codeAddress), error.what());
+        return {};
+    }
+#else
+    return PrepareRegisteredStrict(snapshot, device, state, registration);
+#endif
+}
+
+std::vector<PreparedShaders::Entry> PrepareRegisteredStrict(const ShaderSnapshot& snapshot, const VulkanDevice& device, const QueueState& state, bool registration) {
     using Stage = ShaderRecompiler::ShaderStage;
     const auto header = ReadHeader(snapshot);
     std::uint32_t programRegister;
