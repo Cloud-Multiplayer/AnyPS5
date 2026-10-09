@@ -233,37 +233,26 @@ private:
         _lazy = limits.lazy;
         _chunk = limits.chunk;
         _writeWatched = std::getenv("APS5_NO_WRITE_WATCH") == nullptr;
-        const std::uintptr_t arenaStart = limits.base;
-        const std::uintptr_t end = arenaStart + limits.size;
-        {
-            SYSTEM_INFO system{};
-            GetSystemInfo(&system);
-            const std::uintptr_t granularity = system.dwAllocationGranularity;
-            for (std::uintptr_t cursor = arenaStart; cursor < end;) {
-                MEMORY_BASIC_INFORMATION info{};
-                if (VirtualQuery(reinterpret_cast<const void*>(cursor), &info, sizeof(info)) == 0) throw std::system_error(static_cast<int>(GetLastError()), std::system_category(), "query the guest arena range");
-                const auto regionBase = reinterpret_cast<std::uintptr_t>(info.BaseAddress);
-                if (regionBase > cursor || info.RegionSize == 0 || info.RegionSize > std::numeric_limits<std::uintptr_t>::max() - regionBase || regionBase + info.RegionSize <= cursor)
-                    throw std::runtime_error("invalid host region in guest arena census");
-                const auto regionEnd = std::min(end, regionBase + info.RegionSize);
-                if (_lazy) {
-                    if (info.State != MEM_FREE) {
-                        _hostRegions.emplace_back(cursor, regionEnd);
-                        // Lazy reservations own whole chunks. Even a small host
-                        // mapping excludes its entire chunk from allocation.
-                        _holes.emplace_back(cursor & ~(_chunk - 1), std::min(end, alignUp(regionEnd, _chunk)));
-                    }
-                    cursor = regionEnd;
-                    continue;
-                }
-                const auto first = info.State == MEM_FREE ? std::min(regionEnd, alignUp(cursor, granularity)) : regionEnd;
-                const auto last = std::max(first, regionEnd & ~(granularity - 1));
-                if (first < last && WindowsMappings::Get().Reserve(reinterpret_cast<void*>(first), last - first) == nullptr) throw std::system_error(static_cast<int>(GetLastError()), std::system_category(), "reserve the guest arena range");
-                if (cursor < first) _holes.emplace_back(cursor, first);
-                if (last < regionEnd) _holes.emplace_back(last, regionEnd);
-                cursor = regionEnd;
+        SYSTEM_INFO system{};
+        GetSystemInfo(&system);
+        const std::uintptr_t granularity = system.dwAllocationGranularity;
+        const std::uintptr_t end = ApplicationAreaEnd;
+        std::uint32_t retries = 0;
+        for (std::uintptr_t cursor = ArenaStart; cursor < end;) {
+            MEMORY_BASIC_INFORMATION info{};
+            if (VirtualQuery(reinterpret_cast<const void*>(cursor), &info, sizeof(info)) == 0) throw std::system_error(static_cast<int>(GetLastError()), std::system_category(), "query the guest arena range");
+            const auto regionEnd = std::min(end, reinterpret_cast<std::uintptr_t>(info.BaseAddress) + info.RegionSize);
+            const auto first = info.State == MEM_FREE ? std::min(regionEnd, alignUp(cursor, granularity)) : regionEnd;
+            const auto last = std::max(first, regionEnd & ~(granularity - 1));
+            if (first < last && WindowsMappings::Get().Reserve(reinterpret_cast<void*>(first), last - first) == nullptr) {
+                const auto error = GetLastError();
+                if (error == ERROR_INVALID_ADDRESS && ++retries < 64u) continue;
+                throw std::system_error(static_cast<int>(error), std::system_category(), "reserve the guest arena range");
             }
-            if (!_lazy) _hostRegions = _holes;
+            retries = 0;
+            if (cursor < first) _holes.emplace_back(cursor, first);
+            if (last < regionEnd) _holes.emplace_back(last, regionEnd);
+            cursor = regionEnd;
         }
         const auto holeStart = std::max(SystemReservedStart, arenaStart);
         const auto holeEnd = std::min(SystemReservedEnd, end);
