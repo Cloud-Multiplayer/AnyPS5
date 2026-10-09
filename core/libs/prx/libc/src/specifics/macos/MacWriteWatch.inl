@@ -53,7 +53,14 @@ public:
             pages[(page - begin) / PageBytes] = static_cast<std::uint8_t>(Dirty | (state & ProtectionMask));
         });
         erase(begin, end);
-        _ranges.emplace(begin, Range{end, std::move(pages)});
+        // Stored in pieces of at most ChunkBytes: unmapping part of a range copies the page states of the
+        // piece it cuts, and a title that maps gigabytes at once unmaps small parts of it all the time.
+        for (auto piece = begin; piece < end;) {
+            const auto pieceEnd = std::min(end, (piece + ChunkBytes) & ~(ChunkBytes - 1));
+            const auto first = pages.begin() + static_cast<std::ptrdiff_t>((piece - begin) / PageBytes);
+            _ranges.emplace(piece, Range{pieceEnd, std::vector<std::uint8_t>(first, first + static_cast<std::ptrdiff_t>((pieceEnd - piece) / PageBytes))});
+            piece = pieceEnd;
+        }
     }
 
     bool Unregister(std::uintptr_t begin, std::uintptr_t end) {
@@ -168,6 +175,7 @@ public:
 
 private:
     static constexpr std::uint8_t ProtectionMask = PROT_READ | PROT_WRITE | PROT_EXEC;
+    static constexpr std::uintptr_t ChunkBytes = std::uintptr_t{1} << 20;
     static constexpr std::uint8_t Dirty = 0x10;
     static constexpr std::uint8_t Armed = 0x20;
 

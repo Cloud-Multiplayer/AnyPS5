@@ -1,5 +1,7 @@
 #include "prx/libc/include/GuestAllocations.hpp"
 #include <atomic>
+#include <utility>
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -356,23 +358,40 @@ void GuestAllocationsRemove_nid_postfix(void* mutation, const void* pointer) {
 
 namespace {
 
-std::map<std::uint64_t, std::shared_ptr<const Range>> replaceRange(const void* pointer, std::size_t bytes, bool remove, bool readable, bool writable) {
+// The entries a change replaces and the ones that take their place. Only the entries the range overlaps are
+// visited and rewritten; a title with thousands of ranges changes a few of them many times per frame.
+struct RangeChange {
+    std::vector<std::uint64_t> removed;
+    std::vector<std::pair<std::uint64_t, std::shared_ptr<const Range>>> added;
+
+    void Commit() {
+        auto& ranges = registry().ranges;
+        for (const auto base : removed) ranges.erase(base);
+        for (auto& [base, entry] : added) ranges.insert_or_assign(base, std::move(entry));
+    }
+};
+
+RangeChange replaceRange(const void* pointer, std::size_t bytes, bool remove, bool readable, bool writable) {
     const auto address = reinterpret_cast<std::uintptr_t>(pointer);
     require(bytes != 0 && bytes <= std::numeric_limits<std::uint64_t>::max() - address, "invalid guest protection or unmap range");
     require(!writable || readable, "writable guest allocation must be readable");
     const auto end = address + bytes;
-    auto replacement = registry().ranges;
+    RangeChange change;
     auto cursor = address;
-    for (const auto& [base, entry] : registry().ranges) {
-        const auto& range = *entry;
+    const auto& ranges = registry().ranges;
+    auto it = ranges.upper_bound(address);
+    if (it != ranges.begin()) --it;
+    for (; it != ranges.end(); ++it) {
+        const auto base = it->first;
+        const auto& range = *it->second;
         const auto finish = base + range.bytes;
         if (finish <= address) continue;
         if (base >= end) break;
-        if (base > cursor) std::fprintf(stderr, "[guest-allocations] range 0x%llx-0x%llx has a hole at 0x%llx-0x%llx (%zu registered ranges)\n", static_cast<unsigned long long>(address), static_cast<unsigned long long>(end), static_cast<unsigned long long>(cursor), static_cast<unsigned long long>(base), registry().ranges.size());
+        if (base > cursor) std::fprintf(stderr, "[guest-allocations] range 0x%llx-0x%llx has a hole at 0x%llx-0x%llx (%zu registered ranges)\n", static_cast<unsigned long long>(address), static_cast<unsigned long long>(end), static_cast<unsigned long long>(cursor), static_cast<unsigned long long>(base), ranges.size());
         require(base <= cursor, "guest protection or unmap range has a hole");
-        replacement.erase(base);
+        change.removed.push_back(base);
         const auto insert = [&](std::uint64_t first, std::uint64_t last, bool canRead, bool canWrite) {
-            if (first < last) replacement.emplace(first, std::make_shared<const Range>(Range{first, static_cast<std::size_t>(last - first), canRead, canWrite, range.allocationAddress, range.allocationBytes, range.releasable}));
+            if (first < last) change.added.emplace_back(first, std::make_shared<const Range>(Range{first, static_cast<std::size_t>(last - first), canRead, canWrite, range.allocationAddress, range.allocationBytes, range.releasable}));
         };
         insert(base, std::max<std::uint64_t>(base, address), range.readable, range.writable);
         if (!remove) insert(std::max<std::uint64_t>(base, address), std::min<std::uint64_t>(finish, end), readable, writable);
@@ -380,7 +399,7 @@ std::map<std::uint64_t, std::shared_ptr<const Range>> replaceRange(const void* p
         cursor = std::min<std::uint64_t>(finish, end);
     }
     require(cursor == end, "guest protection or unmap range is not registered");
-    return replacement;
+    return change;
 }
 
 }
@@ -388,9 +407,9 @@ std::map<std::uint64_t, std::shared_ptr<const Range>> replaceRange(const void* p
 void GuestAllocationsProtect_nid_postfix(void* mutation, const void* pointer, std::size_t bytes, bool readable, bool writable, const std::function<void()>& apply) {
     GuestAllocationsRequireUnpinned_nid_postfix(mutation, pointer, bytes);
     recordChange(mutation, pointer, bytes);
-    auto replacement = replaceRange(pointer, bytes, false, readable, writable);
+    auto change = replaceRange(pointer, bytes, false, readable, writable);
     apply();
-    registry().ranges.swap(replacement);
+    change.Commit();
 }
 
 void GuestAllocationsUnmap_nid_postfix(void* mutation, const void* pointer, std::size_t bytes, const std::function<void(const void*, std::size_t, const void*, bool)>& apply) {
@@ -414,13 +433,19 @@ void GuestAllocationsUnmap_nid_postfix(void* mutation, const void* pointer, std:
         const auto range = *containing;
         require(range.releasable, "guest image memory cannot be unmapped");
         const auto pieceEnd = std::min<std::uint64_t>(end, range.allocationAddress + range.allocationBytes);
-        auto replacement = replaceRange(reinterpret_cast<const void*>(cursor), pieceEnd - cursor, true, false, false);
+        auto change = replaceRange(reinterpret_cast<const void*>(cursor), pieceEnd - cursor, true, false, false);
+        // Last piece of its allocation when no entry of that allocation remains: its entries all lie inside
+        // the allocation's own span.
         bool last = true;
-        for (const auto& [base, entry] : replacement) {
+        for (const auto& [base, entry] : change.added) {
             if (entry->allocationAddress == range.allocationAddress) last = false;
         }
+        const auto& ranges = registry().ranges;
+        for (auto entry = ranges.lower_bound(range.allocationAddress); last && entry != ranges.end() && entry->first < range.allocationAddress + range.allocationBytes; ++entry) {
+            if (entry->second->allocationAddress == range.allocationAddress && std::find(change.removed.begin(), change.removed.end(), entry->first) == change.removed.end()) last = false;
+        }
         apply(reinterpret_cast<const void*>(cursor), pieceEnd - cursor, reinterpret_cast<const void*>(range.allocationAddress), last);
-        registry().ranges.swap(replacement);
+        change.Commit();
         any = true;
         cursor = pieceEnd;
     }
