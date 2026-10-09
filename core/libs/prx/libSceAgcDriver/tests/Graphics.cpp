@@ -80,6 +80,40 @@ void expectFailure(TAction action, std::string_view reason) {
     throw std::runtime_error("expected graphics rejection: " + std::string(reason));
 }
 
+void primitiveRestartTests() {
+    using namespace AgcDriver::Graphics;
+    Context context{};
+    auto state = DecodeState(makeState());
+    for (const auto topology : {VK_PRIMITIVE_TOPOLOGY_LINE_STRIP, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN}) {
+        state.topology = topology;
+        state.primitiveRestart = false;
+        context.primitiveRestartRequired = false;
+        Require(!HostPrimitiveRestart(context, state), "a native Vulkan strip enabled unwanted restart");
+        ValidatePrimitiveRestartIndex(context, state, 2u, 0xffffu);
+        context.primitiveRestartRequired = true;
+        Require(HostPrimitiveRestart(context, state), "a Metal strip attempted to disable primitive restart");
+        ValidatePrimitiveRestartIndex(context, state, 2u, 0xfffeu);
+        ValidatePrimitiveRestartIndex(context, state, 4u, 0xfffffffeu);
+        ValidatePrimitiveRestartIndex(context, state, 4u, 0xffffu);
+        expectFailure([&] { ValidatePrimitiveRestartIndex(context, state, 2u, 0xffffu); }, "all-ones vertex index");
+        expectFailure([&] { ValidatePrimitiveRestartIndex(context, state, 4u, 0xffffffffu); }, "all-ones vertex index");
+        state.primitiveRestart = true;
+        ValidatePrimitiveRestartIndex(context, state, 2u, 0xffffu);
+        ValidatePrimitiveRestartIndex(context, state, 4u, 0xffffffffu);
+    }
+    for (const auto topology : {VK_PRIMITIVE_TOPOLOGY_POINT_LIST, VK_PRIMITIVE_TOPOLOGY_LINE_LIST, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST}) {
+        state.topology = topology;
+        state.primitiveRestart = false;
+        Require(!HostPrimitiveRestart(context, state), "Metal enabled restart for a list topology");
+        ValidatePrimitiveRestartIndex(context, state, 2u, 0xffffu);
+        state.primitiveRestart = true;
+        Require(!HostPrimitiveRestart(context, state), "list restart ignored the device feature");
+        context.primitiveListRestart = true;
+        Require(HostPrimitiveRestart(context, state), "supported list restart was lost");
+        context.primitiveListRestart = false;
+    }
+}
+
 void stateTests() {
     AgcDriver::QueueState initial;
     Require(initial.context.at(0x200) == 0 && initial.context.at(0x83) == 0xffff, "initial context state is missing");
@@ -2732,6 +2766,7 @@ int main() {
             AgcDriver::Graphics::ValidateDepthBounds(unrestricted, bounded);
         }
         RunGuestLeaseWaitTests();
+        primitiveRestartTests();
         stateTests();
         depthMaintenanceTests();
         hardwareScreenOffsetTests();

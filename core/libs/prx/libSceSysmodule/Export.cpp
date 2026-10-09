@@ -16,6 +16,10 @@
 #include "SceTypes.hpp"
 #include "ModuleTable.hpp"
 #include "prx/libc/include/General.hpp"
+#ifdef __APPLE__
+#include <mach/mach.h>
+#include <mach/mach_vm.h>
+#endif
 
 namespace {
 
@@ -44,6 +48,23 @@ bool fillModuleInfoForUnwind(std::uint64_t addr, ModuleInfoForUnwind* info) {
     path[len] = '\0';
     std::strncpy(info->name, path, sizeof(info->name) - 1);
     info->name[sizeof(info->name) - 1] = '\0';
+    return true;
+#elif defined(__APPLE__)
+    // One region query; the generic path below would render the whole address space as text for each call,
+    // and a title's unwinder calls this for every frame it steps over.
+    mach_vm_address_t start = addr;
+    mach_vm_size_t size = 0;
+    vm_region_basic_info_data_64_t basic{};
+    mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
+    mach_port_t object = MACH_PORT_NULL;
+    if (mach_vm_region(mach_task_self(), &start, &size, VM_REGION_BASIC_INFO_64, reinterpret_cast<vm_region_info_t>(&basic), &count, &object) != KERN_SUCCESS || start > addr) return false;
+    info->st_size = sizeof(ModuleInfoForUnwind);
+    info->name[0] = '\0';
+    info->eh_frame_hdr_addr = 0;
+    info->eh_frame_addr = 0;
+    info->eh_frame_size = 0;
+    info->seg0_addr = start;
+    info->seg0_size = size;
     return true;
 #else
     std::ifstream maps(APS5_PROC_SELF_MAPS);
@@ -96,7 +117,12 @@ extern "C" {
 int APS5_VABI sceSysmoduleGetModuleInfoForUnwind(std::uint64_t addr, int flags, ModuleInfoForUnwind* info) {
     (void)flags;
     if (!fillModuleInfoForUnwind(addr, info)) {
+#ifdef __APPLE__
+        // The title's unwinder asks about every frame it steps to and handles the error itself.
+        return static_cast<int>(0x80020003);
+#else
         throw std::runtime_error("sceSysmoduleGetModuleInfoForUnwind: address not found");
+#endif
     }
     return 0;
 }

@@ -1,3 +1,7 @@
+#include <cstring>
+#include <cstdio>
+#include <chrono>
+#include <atomic>
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Queues/Submission.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Diagnostics.hpp"
@@ -232,7 +236,18 @@ void Driver::Submit(const Packet* packet, std::uint32_t queue) {
     changed.notify_all();
     // Debug aid: APS5_SYNC_SUBMIT=1 returns to the guest only after the worker has executed the submission,
     // which tells a guest that reuses its memory too early apart from a driver that reads it wrong.
-    static const bool syncSubmit = std::getenv("APS5_SYNC_SUBMIT") != nullptr;
+    // APS5_SYNC_SUBMIT=alternate switches it on and off every 20 seconds and logs each switch, to compare both
+    // in one session.
+    static const char* const syncSetting = std::getenv("APS5_SYNC_SUBMIT");
+    static const bool alternate = syncSetting != nullptr && std::strcmp(syncSetting, "alternate") == 0;
+    bool syncSubmit = syncSetting != nullptr;
+    if (alternate) {
+        static const auto started = std::chrono::steady_clock::now();
+        static std::atomic<long long> reported{-1};
+        const auto period = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - started).count() / 20;
+        syncSubmit = period % 2 == 0;
+        if (reported.exchange(period) != period) std::fprintf(stderr, "[sync-submit] %s\n", syncSubmit ? "on" : "off");
+    }
     if (syncSubmit) WaitIdle();
 }
 

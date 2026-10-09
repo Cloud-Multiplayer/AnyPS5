@@ -90,6 +90,8 @@ void ValidateViewport(const Context& context, const VkViewport& viewport);
 // gl_FragCoord.z, which is the accepted difference. A draw that uses depth keeps its range and is rejected.
 VkViewport HostViewport(const Context& context, const State& state);
 void ValidateDepthBounds(const Context& context, const State& state);
+bool HostPrimitiveRestart(const Context& context, const State& state);
+void ValidatePrimitiveRestartIndex(const Context& context, const State& state, std::uint32_t indexSize, std::uint32_t highestIndex);
 
 void ValidateShaderPair(const ShaderRecompiler::RecompileResult& vertex, const ShaderRecompiler::RecompileResult& fragment);
 // Returns the color attachment locations the pixel shader writes.

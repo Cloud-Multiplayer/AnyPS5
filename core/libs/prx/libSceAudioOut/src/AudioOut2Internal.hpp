@@ -103,6 +103,8 @@ struct AudioOut2Context {
     std::uint64_t summaryPolls = 0;
     // Largest sample magnitude of the grains mixed since the last summary: the mixed signal's level.
     float summaryPeak = 0.0f;
+    float limiterGain = 1.0f;
+    std::uint64_t limitedFrames = 0;
     std::chrono::steady_clock::time_point summaryStart;
 };
 

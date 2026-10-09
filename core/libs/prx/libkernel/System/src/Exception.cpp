@@ -5,12 +5,19 @@
 #include "prx/libkernel/KernelErrors.hpp"
 #include "prx/libkernel/Pthread/include/Pthread.hpp"
 #include <array>
+#include <atomic>
+#include <cerrno>
 #include <cstring>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
 #ifdef _WIN32
 #include <windows.h>
+#endif
+#ifdef __APPLE__
+#include <pthread.h>
+#include <signal.h>
+#include <sys/ucontext.h>
 #endif
 
 extern "C" Pthread APS5_VABI scePthreadSelf();
@@ -238,6 +245,88 @@ bool RaiseOn(Pthread thread, GuestExceptionHandler handler, int signum) {
 }
 #endif
 
+#ifdef __APPLE__
+// Delivery through a host signal: the handler runs on the target thread's own stack with the interrupted
+// register state, which is what a title's collector reads to scan that thread. Deliveries may nest (a
+// title suspends a thread inside its handler and raises again to resume it), hence SA_NODEFER.
+constexpr int HostSignal = SIGUSR2;
+constexpr int GuestSignal = 30;
+std::atomic<void*> raisedHandler{nullptr};
+
+void HostSignalEntry(int, siginfo_t*, void* raw) {
+    const auto handler = reinterpret_cast<GuestExceptionHandler>(raisedHandler.load(std::memory_order_acquire));
+    if (handler == nullptr) return;
+    const int savedErrno = errno;
+    auto* machine = static_cast<ucontext_t*>(raw)->uc_mcontext;
+    auto& state = machine->__ss;
+    GuestUcontext ucontext{};
+    auto& m = ucontext.mcontext;
+    m.rdi = state.__rdi;
+    m.rsi = state.__rsi;
+    m.rdx = state.__rdx;
+    m.rcx = state.__rcx;
+    m.r8 = state.__r8;
+    m.r9 = state.__r9;
+    m.rax = state.__rax;
+    m.rbx = state.__rbx;
+    m.rbp = state.__rbp;
+    m.r10 = state.__r10;
+    m.r11 = state.__r11;
+    m.r12 = state.__r12;
+    m.r13 = state.__r13;
+    m.r14 = state.__r14;
+    m.r15 = state.__r15;
+    m.rip = state.__rip;
+    m.rsp = state.__rsp;
+    m.rflags = state.__rflags;
+    m.cs = state.__cs;
+    m.len = sizeof(GuestMcontext);
+    constexpr std::size_t FxsaveBytes = 512;
+    auto* fxsave = reinterpret_cast<std::uint8_t*>(&machine->__fs.__fpu_fcw);
+    static_assert(FxsaveBytes <= sizeof(m.fpstate));
+    std::memcpy(m.fpstate, fxsave, FxsaveBytes);
+    handler(GuestSignal, &ucontext);
+    state.__rdi = m.rdi;
+    state.__rsi = m.rsi;
+    state.__rdx = m.rdx;
+    state.__rcx = m.rcx;
+    state.__r8 = m.r8;
+    state.__r9 = m.r9;
+    state.__rax = m.rax;
+    state.__rbx = m.rbx;
+    state.__rbp = m.rbp;
+    state.__r10 = m.r10;
+    state.__r11 = m.r11;
+    state.__r12 = m.r12;
+    state.__r13 = m.r13;
+    state.__r14 = m.r14;
+    state.__r15 = m.r15;
+    state.__rip = m.rip;
+    state.__rsp = m.rsp;
+    state.__rflags = m.rflags;
+    std::memcpy(fxsave, m.fpstate, FxsaveBytes);
+    errno = savedErrno;
+}
+
+bool RaiseOn(Pthread thread, GuestExceptionHandler handler) {
+    static std::once_flag installed;
+    std::call_once(installed, [] {
+        struct sigaction action {};
+        action.sa_sigaction = &HostSignalEntry;
+        action.sa_flags = SA_SIGINFO | SA_RESTART | SA_NODEFER;
+        sigemptyset(&action.sa_mask);
+        if (sigaction(HostSignal, &action, nullptr) != 0) throw std::runtime_error("sceKernelRaiseException: cannot install the host signal handler");
+    });
+    raisedHandler.store(reinterpret_cast<void*>(handler), std::memory_order_release);
+    const auto native = thread == scePthreadSelf() ? pthread_self() : static_cast<pthread_t>(thread->hostThread.load(std::memory_order_acquire));
+    if (native == nullptr) return false;
+    const int result = pthread_kill(native, HostSignal);
+    if (result == ESRCH) return false;
+    if (result != 0) throw std::runtime_error("sceKernelRaiseException: cannot signal the target thread");
+    return true;
+}
+#endif
+
 }
 
 #ifdef _WIN32
@@ -290,6 +379,8 @@ int APS5_VABI sceKernelRaiseException(Pthread thread, int signum) {
  if (handler == nullptr) throw std::runtime_error("sceKernelRaiseException: no handler installed for the signal");
 #ifdef _WIN32
  return RaiseOn(thread, handler, signum) ? 0 : SCE_KERNEL_ERROR_ESRCH;
+#elif defined(__APPLE__)
+ return RaiseOn(thread, handler) ? 0 : SCE_KERNEL_ERROR_ESRCH;
 #else
  NotImplemented_nid_no_patch(__func__);
  return 0;

@@ -116,10 +116,25 @@ public:
         end = (end + PageBytes - 1) & ~(PageBytes - 1);
         const Lock lock(_lock);
         _hostWrites.emplace_back(begin, end);
+        // One system call per run of armed pages with the same protection, not one per page.
+        std::uintptr_t runBegin = 0, runEnd = 0;
+        int runProtection = 0;
+        const auto flush = [&] {
+            if (runEnd > runBegin) ::mprotect(reinterpret_cast<void*>(runBegin), runEnd - runBegin, runProtection);
+            runBegin = runEnd = 0;
+        };
         forEachPage(begin, end, [&](std::uintptr_t page, std::uint8_t& state) {
-            if ((state & Armed) != 0) ::mprotect(reinterpret_cast<void*>(page), PageBytes, state & ProtectionMask);
+            if ((state & Armed) != 0) {
+                if (runEnd != page || runProtection != (state & ProtectionMask)) {
+                    flush();
+                    runBegin = page;
+                    runProtection = state & ProtectionMask;
+                }
+                runEnd = page + PageBytes;
+            }
             state = static_cast<std::uint8_t>((state & ProtectionMask) | Dirty);
         });
+        flush();
     }
 
     void EndHostWrite(std::uintptr_t begin, std::uintptr_t end) {

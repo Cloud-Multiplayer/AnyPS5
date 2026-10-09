@@ -25,6 +25,21 @@ void Error(const char* message) {
     std::snprintf(loaderError.data(), loaderError.size(), "%s", message);
     pendingError = true;
 }
+#ifdef __APPLE__
+// Guest modules are ELF images mapped by the loader executable (core/macos/loader), not by dyld.
+void* LoaderOpen(const char* path) {
+    static const auto open = reinterpret_cast<void* (*)(const char*)>(::dlsym(RTLD_MAIN_ONLY, "Aps5LoaderOpen"));
+    return open != nullptr ? open(path) : nullptr;
+}
+int LoaderStart(void* handle, std::size_t args, const void* argp) {
+    static const auto start = reinterpret_cast<int (*)(void*, std::size_t, const void*)>(::dlsym(RTLD_MAIN_ONLY, "Aps5LoaderStart"));
+    return start != nullptr ? start(handle, args, argp) : 0;
+}
+void* LoaderSymbol(void* handle, const char* name) {
+    static const auto symbol = reinterpret_cast<void* (*)(void*, const char*)>(::dlsym(RTLD_MAIN_ONLY, "Aps5LoaderSymbol"));
+    return symbol != nullptr ? symbol(handle, name) : nullptr;
+}
+#endif
 struct Module {
     void* native = nullptr;
     bool owned = true;
@@ -46,6 +61,8 @@ std::map<const void*, std::uintptr_t> imageIds;
 void* Symbol(Module& module, const char* name) {
 #ifdef _WIN32
     return reinterpret_cast<void*>(GetProcAddress(static_cast<HMODULE>(module.native), name));
+#elif defined(__APPLE__)
+    return LoaderSymbol(module.native, name);
 #else
     return ::dlsym(module.native, name);
 #endif
@@ -78,6 +95,9 @@ bool FromGuestModule(void* address) {
 }
 
 void* DefaultScopeSymbol(const char* symbolName) {
+#ifdef __APPLE__
+    return LoaderSymbol(nullptr, symbolName);
+#endif
     auto* result = ::dlsym(RTLD_DEFAULT, symbolName);
     return FromGuestModule(result) ? result : nullptr;
 }
@@ -135,8 +155,15 @@ void* APS5_VABI dlopen_nid_postfix(const char* path, int flags) {
         const auto resolved = path ? RelinkedModulePath(ResolvePath_nid_no_patch(path)).string() : std::string{};
         const int nativeFlags = ((flags & 3) == 1 ? RTLD_LAZY : RTLD_NOW) |
             ((flags & 0x100) ? RTLD_GLOBAL : RTLD_LOCAL);
+#ifdef __APPLE__
+        (void)nativeFlags;
+        module->native = LoaderOpen(path ? resolved.c_str() : nullptr);
+        module->owned = false;
+        if (!module->native) { Error("dlopen: no relinked guest module for this path"); return nullptr; }
+#else
         module->native = ::dlopen(path ? resolved.c_str() : nullptr, nativeFlags);
         if (!module->native) { Error(::dlerror()); return nullptr; }
+#endif
 #endif
         std::lock_guard lock(modulesMutex);
         const auto handle = nextHandle++;
@@ -182,6 +209,23 @@ int APS5_VABI dlclose_nid_postfix(void* handle) {
     // Unload outside the registry lock: module destructors may call loader APIs.
     module.reset();
     return 0;
+}
+int StartModule_nid_no_patch(void* handle, std::size_t args, const void* argp) {
+#ifdef __APPLE__
+    std::shared_ptr<Module> module;
+    {
+        std::lock_guard lock(modulesMutex);
+        const auto found = modules.find(reinterpret_cast<std::uintptr_t>(handle));
+        if (found == modules.end()) return 0;
+        module = found->second;
+    }
+    return LoaderStart(module->native, args, argp);
+#else
+    (void)handle;
+    (void)args;
+    (void)argp;
+    return 0;
+#endif
 }
 std::int32_t ModuleIdForImage_nid_no_patch(const void* native) {
     std::lock_guard lock(modulesMutex);

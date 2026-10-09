@@ -81,6 +81,10 @@ struct PthreadPrivate {
 #else
     std::thread _thr;
 #endif
+#ifdef __APPLE__
+    // pthread_t of the running thread; std::thread gives it up once the thread is detached.
+    std::atomic<void*> hostThread{nullptr};
+#endif
     std::thread::id threadId;
     std::atomic<unsigned> references{2};
     void* stackAddress = nullptr;

@@ -13,6 +13,9 @@
 #endif
 #include "CacheKey.hpp"
 #include "BdaAbi.hpp"
+#include "ControlFlow/GraphBuilder.hpp"
+#include "RdnaDecoder/RdnaInstructionDecoder.hpp"
+#include "Translation/FixedFunctionInterpolation.hpp"
 #include <spirv/unified1/spirv.hpp>
 #include <algorithm>
 #include <array>
@@ -41,7 +44,9 @@ void expectFailure(TAction action, const char* expected, const char* message) {
     try {
         action();
     } catch (const std::runtime_error& error) {
-        require(std::string(error.what()).find(expected) != std::string::npos, "unexpected failure reason");
+        if (std::string(error.what()).find(expected) == std::string::npos) {
+            throw std::runtime_error(std::string(message) + ": expected " + expected + ", got " + error.what());
+        }
         return;
     }
     throw std::runtime_error(message);
@@ -560,8 +565,8 @@ void verifyLanesOutsideHostSubgroup() {
     using namespace ShaderRecompiler;
     const auto pixel = [](std::span<const std::uint32_t> code, std::uint32_t subgroupSize) {
         ShaderPixelStageInfo info{};
-        info.inputAddr = PixelInputBit(PixelInput::PerspectiveCenter);
-        info.hasPerspectiveCenterVgpr = true;
+        info.inputAddr = PixelInputBit(PixelInput::PositionX);
+        info.posX = true;
         info.targetOutputMode[0] = 9u;
         info.targetExportMapping.fill(0xe4u);
         RecompileRequest request{};
@@ -1022,6 +1027,42 @@ std::vector<std::uint32_t> noPerspectiveLocations(std::span<const std::uint32_t>
     std::vector<std::uint32_t> result2;
     for (const auto id : decorated) result2.push_back(locations.count(id) != 0 ? locations.at(id) : 0xffffffffu);
     return result2;
+}
+
+void verifyInterleavedInterpolation() {
+    using namespace ShaderRecompiler;
+    ShaderPixelInputInfo pixel;
+    pixel.inputNum = 1u;
+    pixel.psInputVgpr[static_cast<std::size_t>(PixelInput::PerspectiveCenter)] = 0u;
+    const auto validate = [&](std::uint32_t imageWord, std::uint32_t operands, std::optional<std::uint32_t> nsa = std::nullopt) {
+        std::vector<std::uint32_t> code{0xc8200000u, imageWord, operands};
+        if (nsa) code.push_back(*nsa);
+        code.insert(code.end(), {0xc8210001u, 0xbf810000u});
+        const auto program = RdnaInstructionDecoder{}.Decode(code);
+        const auto graph = GraphBuilder{}.Build(program);
+        ValidateFixedFunctionInterpolation(program, graph, pixel);
+    };
+    validate(0xf09c0f08u, 0x00000206u);
+    validate(0xf09c0f08u, 0x80000606u);
+    validate(0xf09c0f08u, 0x40000207u);
+    validate(0xf09c0f0au, 0x00000206u, 0x08080807u);
+    const auto rejected = [&](auto action) {
+        expectFailure(action, "fixed-function interpolation", "image read was allowed to consume or overwrite a partial interpolation result");
+    };
+    rejected([&] { validate(0xf09c0f08u, 0x00000207u); });
+    rejected([&] { validate(0xf09c0f08u, 0x00000506u); });
+    rejected([&] { validate(0xf09d0f08u, 0x80000606u); });
+    rejected([&] { validate(0xf09c0f0au, 0x00000206u, 0x08080808u); });
+    rejected([&] { validate(0xf09c0f10u, 0x00000206u); });
+    const auto validateExport = [&](std::uint32_t control, std::uint32_t sources) {
+        const std::array<std::uint32_t, 3> code{control, sources, 0xbf810000u};
+        const auto program = RdnaInstructionDecoder{}.Decode(code);
+        ValidateFixedFunctionInterpolation(program, GraphBuilder{}.Build(program), pixel);
+    };
+    validateExport(0xf8001801u, 2u);
+    validateExport(0xf8001c03u, 2u);
+    rejected([&] { validateExport(0xf8001803u, 2u); });
+    rejected([&] { validateExport(0xf8001c0fu, 2u); });
 }
 
 void verifyPixelInputs() {
@@ -1715,6 +1756,7 @@ int main() {
         verifyLanesOutsideHostSubgroup();
         verifyHalfWaveReduction();
         verifyMeshConfiguration();
+        verifyInterleavedInterpolation();
         verifyPixelInputs();
         verifyPixelRequestSerialization();
         verifyLegacyPixelRequests();

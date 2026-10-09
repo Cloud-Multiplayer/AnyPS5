@@ -6,11 +6,13 @@
 // instruction is rewritten in place to read a pthread TSD slot through GS, which macOS already uses for
 // thread-specific data.
 #include "HostSymbols.hpp"
+#include "ContextDiagnostics.hpp"
 
 #include <codegen/x86/X64InstructionDecoder.hpp>
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <cerrno>
 #include <cstdint>
 #include <cstdio>
@@ -87,6 +89,7 @@ struct Module {
     const std::uint8_t* tlsImage = nullptr;
     std::size_t tlsFileBytes = 0, tlsMemoryBytes = 0, tlsAlign = 1, tlsOffset = 0;
     std::size_t tlsModuleId = 0;
+    bool started = false;
 
     std::uint64_t Tag(std::int64_t tag) const {
         for (const auto& entry : dynamic)
@@ -96,6 +99,8 @@ struct Module {
 };
 
 std::vector<std::unique_ptr<Module>> modules;
+// Dependencies before their users, the order ld.so runs initializers in.
+std::vector<Module*> initializationOrder;
 std::size_t staticTlsBytes = 0;
 pthread_key_t threadPointerKey, stackGuardKey, scratchKey;
 bool verbose = false;
@@ -378,13 +383,16 @@ Module* Load(const std::filesystem::path& path) {
     if (verbose && !loaded->exports.empty()) std::fprintf(stderr, "aps5-run: first export %s\n", loaded->exports.begin()->first.c_str());
     if (verbose) std::fprintf(stderr, "aps5-run: mapped %s at %p (+0x%zx), %zu symbols, %zu exports, tls %zu bytes\n", path.filename().c_str(), static_cast<void*>(loaded->base), loaded->span, loaded->symbolCount, loaded->exports.size(), loaded->tlsMemoryBytes);
 
-    const auto origin = modules.front()->path.parent_path();
+    // $ORIGIN is the directory of the module naming the dependency; the system libraries sit beside the executable.
+    const auto origin = loaded->path.parent_path();
+    const auto libraries = modules.front()->path.parent_path() / "libs";
     for (const auto& entry : loaded->dynamic) {
         if (entry.tag != DtNeeded) continue;
         const std::string name = loaded->strings + entry.value;
-        if (name.rfind("$ORIGIN/", 0) == 0) Load(origin / name.substr(8));
-        else if (name.find("ld-linux") == std::string::npos) HostSymbols::LoadLibrary(origin / "libs", name);
+        if (name.rfind("$ORIGIN/", 0) == 0) Load((origin / name.substr(8)).lexically_normal());
+        else if (name.find("ld-linux") == std::string::npos) HostSymbols::LoadLibrary(libraries, name);
     }
+    initializationOrder.push_back(loaded);
     return loaded;
 }
 
@@ -462,6 +470,32 @@ pthread_mutex_t mainThreadMutex = PTHREAD_MUTEX_INITIALIZER;
 pthread_cond_t mainThreadChanged = PTHREAD_COND_INITIALIZER;
 std::vector<MainThreadTask> mainThreadTasks;
 
+// The console calls a module's init routine as init(argumentBytes, arguments, module_start): it runs the
+// constructors and then module_start with the two arguments. The relinker puts a stub in front that clears
+// all three, for ld.so, which passes none of them. A module the title starts itself gets the real values, so
+// the stub is stepped over.
+int StartModule(Module& module, std::size_t argumentBytes, const void* arguments, bool byTitle) {
+    if (module.started) return 0;
+    module.started = true;
+    const auto initializer = module.Tag(DtInit);
+    if (initializer == 0) return 0;
+    auto* stub = module.base + initializer;
+    using Initializer = int (*)(std::size_t, const void*, void*);
+    static constexpr std::uint8_t clearedArguments[] = {0x31, 0xff, 0x31, 0xf6, 0x31, 0xd2, 0xe9};
+    if (!byTitle || std::memcmp(stub, clearedArguments, sizeof(clearedArguments)) != 0) {
+        if (verbose) std::fprintf(stderr, "aps5-run: starting %s\n", module.path.filename().c_str());
+        return reinterpret_cast<Initializer>(stub)(0, nullptr, nullptr);
+    }
+    std::int32_t displacement = 0;
+    std::memcpy(&displacement, stub + sizeof(clearedArguments), 4);
+    auto* original = stub + sizeof(clearedArguments) + 4 + displacement;
+    void* moduleStart = nullptr;
+    for (const char* name : {"BaOKcng8g88#guest", "BaOKcng8g88", "module_start#guest", "module_start"})
+        if (const auto found = module.exports.find(name); moduleStart == nullptr && found != module.exports.end()) moduleStart = module.base + found->second;
+    if (verbose) std::fprintf(stderr, "aps5-run: starting %s with %zu argument bytes at %p, module_start %p\n", module.path.filename().c_str(), argumentBytes, arguments, moduleStart);
+    return reinterpret_cast<Initializer>(original)(argumentBytes, arguments, moduleStart);
+}
+
 struct GuestStart {
     Module* executable;
     char** arguments;
@@ -470,8 +504,12 @@ struct GuestStart {
 
 void* GuestMain(void* data) {
     const auto start = *static_cast<GuestStart*>(data);
-    for (std::size_t i = modules.size(); i-- > 1;)
-        if (const auto initializer = modules[i]->Tag(DtInit); initializer != 0) reinterpret_cast<void (*)()>(modules[i]->base + initializer)();
+    // The console starts the modules in sce_module with the process. Any other module is started by the
+    // title, through sceKernelLoadStartModule and with arguments (Aps5LoaderStart).
+    for (auto* module : initializationOrder) {
+        const auto directory = module->path.parent_path().filename();
+        if (module != start.executable && (directory == "sce_module" || directory == "sce_modules")) StartModule(*module, 0, nullptr, false);
+    }
     if (verbose) std::fprintf(stderr, "aps5-run: entering %s at %p\n", start.executable->path.filename().c_str(), static_cast<void*>(start.executable->base + start.executable->entry));
     Enter(start.executable->base + start.executable->entry, start.arguments, start.count);
 }
@@ -539,6 +577,51 @@ __attribute__((visibility("default"))) int dladdr1(const void* address, Dl_info*
     return 0;
 }
 
+// Runtime module loading for the system libraries' dlopen (libkernel/Module/src/DynamicLoader.cpp). The
+// relinker lists every bundled module as a dependency of the executable, so a title that opens one by its
+// console path normally gets the image mapped at start; it is matched by file name. Opening does not start
+// the module.
+__attribute__((visibility("default"))) void* Aps5LoaderOpen(const char* path) {
+    if (path == nullptr) return modules.front().get();
+    const std::filesystem::path wanted(path);
+    // The console file system does not distinguish case, and titles rely on it.
+    const auto folded = [](std::string text) {
+        for (auto& character : text) character = static_cast<char>(std::tolower(static_cast<unsigned char>(character)));
+        return text;
+    };
+    const auto name = folded(wanted.filename().string());
+    for (const auto& module : modules) {
+        const auto loaded = folded(module->path.filename().string());
+        if (module->path == wanted || loaded == name || loaded == name + ".guest.prx") return module.get();
+    }
+    std::error_code error;
+    if (!name.ends_with(".guest.prx") || !std::filesystem::is_regular_file(wanted, error)) return nullptr;
+    const auto first = modules.size();
+    auto* opened = Load(wanted);
+    // Thread blocks are sized when the process starts; a module arriving later cannot add to them.
+    for (std::size_t i = first; i < modules.size(); ++i)
+        if (modules[i]->tlsMemoryBytes != 0) Fail("module loaded at run time has thread-local storage: " + modules[i]->path.string());
+    for (std::size_t i = first; i < modules.size(); ++i) Relocate(*modules[i]);
+    for (std::size_t i = first; i < modules.size(); ++i) Protect(*modules[i]);
+    return opened;
+}
+
+// Runs a module's start routine once, with the arguments the title passed to sceKernelLoadStartModule.
+__attribute__((visibility("default"))) int Aps5LoaderStart(void* handle, std::size_t argumentBytes, const void* arguments) {
+    for (const auto& module : modules)
+        if (module.get() == handle) return StartModule(*module, argumentBytes, arguments, true);
+    return 0;
+}
+
+// Looks a symbol up in one guest module, or in all of them when the handle is null.
+__attribute__((visibility("default"))) void* Aps5LoaderSymbol(void* handle, const char* name) {
+    for (const auto& module : modules) {
+        if (handle != nullptr && module.get() != handle) continue;
+        if (const auto found = module->exports.find(name); found != module->exports.end()) return module->base + found->second;
+    }
+    return nullptr;
+}
+
 }
 
 namespace {
@@ -574,9 +657,11 @@ namespace {
 // and the handler records where it was, so blocking calls show up as well as computation. External samplers
 // cannot walk a Rosetta-translated process.
 constexpr std::size_t ProfileCapacity = 1 << 19;
+constexpr std::size_t ProfileCallers = 10;
 struct ProfileSample {
     std::uintptr_t pc;
     pthread_t thread;
+    std::uintptr_t callers[ProfileCallers];
 };
 ProfileSample profileSamples[ProfileCapacity];
 std::atomic<std::size_t> profileCount{0};
@@ -586,11 +671,25 @@ std::atomic<bool> profiling{false};
 
 void ProfileSignal(int, siginfo_t*, void* context) {
     const auto index = profileCount.fetch_add(1, std::memory_order_relaxed);
-    if (index < ProfileCapacity) profileSamples[index] = {static_cast<ucontext_t*>(context)->uc_mcontext->__ss.__rip, pthread_self()};
+    if (index >= ProfileCapacity) return;
+    const auto& state = static_cast<ucontext_t*>(context)->uc_mcontext->__ss;
+    auto& sample = profileSamples[index];
+    sample = {state.__rip, pthread_self(), {}};
+    // Frame pointers, followed only while they stay inside this thread's stack.
+    const auto self = pthread_self();
+    const auto top = reinterpret_cast<std::uintptr_t>(pthread_get_stackaddr_np(self));
+    const auto bottom = top - pthread_get_stacksize_np(self);
+    std::uintptr_t frame = state.__rbp;
+    for (std::size_t depth = 0; depth < ProfileCallers; ++depth) {
+        if (frame < bottom || frame + 16 > top || (frame & 7) != 0) break;
+        const auto* words = reinterpret_cast<const std::uintptr_t*>(frame);
+        sample.callers[depth] = words[1];
+        if (words[0] <= frame) break;
+        frame = words[0];
+    }
 }
 
 void ProfileTrackThread(pthread_t thread, bool alive) {
-    if (!profiling.load(std::memory_order_relaxed)) return;
     pthread_mutex_lock(&profileThreadsMutex);
     if (alive) profileThreads.push_back(thread);
     else profileThreads.erase(std::remove(profileThreads.begin(), profileThreads.end(), thread), profileThreads.end());
@@ -609,9 +708,10 @@ std::string ProfileSymbol(std::uintptr_t pc) {
     return "?";
 }
 
-void* ProfileSampler(void* data) {
-    const auto seconds = static_cast<unsigned>(reinterpret_cast<std::uintptr_t>(data));
+void ProfileOnce(unsigned seconds) {
     const auto self = pthread_self();
+    profileCount = 0;
+    profiling = true;
     for (unsigned tick = 0; tick < seconds * 500; ++tick) {
         usleep(2000);
         pthread_mutex_lock(&profileThreadsMutex);
@@ -625,7 +725,20 @@ void* ProfileSampler(void* data) {
     std::unordered_map<pthread_t, std::unordered_map<std::string, std::size_t>> byThread;
     std::unordered_map<pthread_t, std::size_t> threadTotals;
     for (std::size_t i = 0; i < total; ++i) {
-        ++byThread[profileSamples[i].thread][ProfileSymbol(profileSamples[i].pc)];
+        // A sample inside a system library says little by itself; name the first caller outside them.
+        const auto system = [](const std::string& symbol) { return symbol.rfind("libsystem_", 0) == 0 || symbol.rfind("libc++", 0) == 0 || symbol.rfind("libobjc", 0) == 0 || symbol.rfind("libdyld", 0) == 0; };
+        auto symbol = ProfileSymbol(profileSamples[i].pc);
+        if (system(symbol))
+            for (const auto caller : profileSamples[i].callers) {
+                if (caller == 0) break;
+                const auto name = ProfileSymbol(caller);
+                if (system(name)) continue;
+                // A wait inside the Vulkan layer is more useful with the caller that asked for it.
+                if (symbol.find("__psynch") != std::string::npos && name.rfind("libMoltenVK", 0) == 0) continue;
+                symbol += " <- " + name;
+                break;
+            }
+        ++byThread[profileSamples[i].thread][symbol];
         ++threadTotals[profileSamples[i].thread];
     }
     std::fprintf(stderr, "aps5-run profile: %zu samples, %zu threads\n", total, byThread.size());
@@ -638,9 +751,66 @@ void* ProfileSampler(void* data) {
         char name[64] = "";
         pthread_getname_np(thread, name, sizeof(name));
         std::fprintf(stderr, " thread %p \"%s\" (%zu samples)\n", static_cast<void*>(thread), name, threadTotals[thread]);
-        for (std::size_t i = 0; i < std::min<std::size_t>(14, sorted.size()); ++i) std::fprintf(stderr, "  %5.1f%%  %s\n", 100.0 * sorted[i].first / threadTotals[thread], sorted[i].second.c_str());
+        // APS5_LOADER_PROFILE_LINES=<count> lists more than the default top 14 per thread.
+        static const std::size_t lines = std::getenv("APS5_LOADER_PROFILE_LINES") != nullptr ? static_cast<std::size_t>(std::max(1, std::atoi(std::getenv("APS5_LOADER_PROFILE_LINES")))) : 14;
+        for (std::size_t i = 0; i < std::min<std::size_t>(lines, sorted.size()); ++i) std::fprintf(stderr, "  %5.1f%%  %s\n", 100.0 * sorted[i].first / threadTotals[thread], sorted[i].second.c_str());
+    }
+}
+
+void* ProfileSampler(void* data) {
+    const auto seconds = static_cast<unsigned>(reinterpret_cast<std::uintptr_t>(data));
+    // APS5_LOADER_PROFILE_DELAY=<seconds> skips start-up, to sample a state the title reaches later.
+    if (const char* delay = std::getenv("APS5_LOADER_PROFILE_DELAY")) sleep(static_cast<unsigned>(std::max(0, std::atoi(delay))));
+    // APS5_LOADER_PROFILE_REPEAT=<seconds> profiles again after each pause, for a session whose interesting
+    // part starts at a time nobody knows in advance.
+    const char* repeat = std::getenv("APS5_LOADER_PROFILE_REPEAT");
+    for (;;) {
+        ProfileOnce(seconds);
+        if (repeat == nullptr) break;
+        sleep(static_cast<unsigned>(std::max(1, std::atoi(repeat))));
     }
     return nullptr;
+}
+
+std::string PreciseSymbol(std::uintptr_t pc) {
+    char text[512];
+    for (const auto& module : modules)
+        if (pc >= reinterpret_cast<std::uintptr_t>(module->base) && pc < reinterpret_cast<std::uintptr_t>(module->base) + module->span) {
+            std::snprintf(text, sizeof(text), "guest %s+0x%zx", module->path.filename().c_str(), static_cast<std::size_t>(pc - reinterpret_cast<std::uintptr_t>(module->base)));
+            return text;
+        }
+    Dl_info info{};
+    if (dladdr(reinterpret_cast<void*>(pc), &info) != 0 && info.dli_fname != nullptr) {
+        std::snprintf(text, sizeof(text), "%s %s+0x%zx", std::filesystem::path(info.dli_fname).filename().c_str(), info.dli_sname != nullptr ? info.dli_sname : "?", static_cast<std::size_t>(pc - reinterpret_cast<std::uintptr_t>(info.dli_saddr != nullptr ? info.dli_saddr : info.dli_fbase)));
+        return text;
+    }
+    std::snprintf(text, sizeof(text), "%p", reinterpret_cast<void*>(pc));
+    return text;
+}
+
+void* ContextReporter(void*) {
+    const auto self = pthread_self();
+    for (;;) {
+        if (ContextDiagnostics::Requested()) {
+            pthread_mutex_lock(&profileThreadsMutex);
+            for (const auto thread : profileThreads)
+                if (!pthread_equal(thread, self)) pthread_kill(thread, SIGUSR1);
+            pthread_mutex_unlock(&profileThreadsMutex);
+        }
+        ContextDiagnostics::Snapshot snapshot{};
+        while (ContextDiagnostics::Read(snapshot)) {
+            std::fprintf(stderr, "aps5-run context: thread %p pc=%s rsp=0x%zx rbp=0x%zx\n",
+                reinterpret_cast<void*>(snapshot.thread), PreciseSymbol(snapshot.pc).c_str(), snapshot.sp, snapshot.fp);
+        }
+        usleep(10000);
+    }
+}
+
+void StartContextDiagnostics() {
+    ContextDiagnostics::Install();
+    pthread_t reporter;
+    if (pthread_create(&reporter, nullptr, &ContextReporter, nullptr) != 0) Fail("cannot create the context diagnostics reporter");
+    pthread_detach(reporter);
 }
 
 void StartProfile(unsigned seconds) {
@@ -649,7 +819,6 @@ void StartProfile(unsigned seconds) {
     action.sa_flags = SA_SIGINFO | SA_RESTART;
     sigaction(SIGPROF, &action, nullptr);
     profiling = true;
-    ProfileTrackThread(pthread_self(), true);
     pthread_t sampler;
     pthread_create(&sampler, nullptr, &ProfileSampler, reinterpret_cast<void*>(static_cast<std::uintptr_t>(seconds)));
 }
@@ -673,6 +842,8 @@ int main(int count, char** arguments) {
     previousThreadHook = pthread_introspection_hook_install(&ThreadHook);
     if (verbose) std::fprintf(stderr, "aps5-run: %zu imports have no native implementation\n", HostSymbols::TrapCount());
 
+    ProfileTrackThread(pthread_self(), true);
+    if (std::getenv("APS5_LOADER_CONTEXT") != nullptr) StartContextDiagnostics();
     if (const char* seconds = std::getenv("APS5_LOADER_PROFILE")) StartProfile(static_cast<unsigned>(std::max(1, std::atoi(seconds))));
     static GuestStart start;
     start = {executable, arguments + 1, count - 1};

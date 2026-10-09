@@ -249,6 +249,9 @@ static unsigned __stdcall StartNativeThread(void* opaque) {
             cursor = reinterpret_cast<std::uintptr_t>(memory.BaseAddress) + memory.RegionSize;
         }
         self->threadId = std::this_thread::get_id();
+#ifdef __APPLE__
+        self->hostThread.store(pthread_self(), std::memory_order_release);
+#endif
         currentThread = self;
         if (!self->name.empty()) {
             const std::wstring description(self->name.begin(), self->name.end());
@@ -319,6 +322,9 @@ int APS5_VABI scePthreadCreate(Pthread* thread, const PthreadAttr* attr, Pthread
     p->_thr = std::thread([self, args = std::move(args), ready = start.get_future()]() mutable {
         if (!ready.get()) return;
         self->threadId = std::this_thread::get_id();
+#ifdef __APPLE__
+        self->hostThread.store(pthread_self(), std::memory_order_release);
+#endif
         struct ThreadGuard {
             PthreadPrivate* self;
             ~ThreadGuard() {
@@ -406,6 +412,9 @@ Pthread APS5_VABI scePthreadSelf() {
             throw std::system_error(GetLastError(), std::system_category(), "Adopting guest thread");
         adopted->nativeHandle = handle;
         adopted->threadId = std::this_thread::get_id();
+#ifdef __APPLE__
+        adopted->hostThread.store(pthread_self(), std::memory_order_release);
+#endif
         adopted->_detached = true;
         adopted->references.store(1, std::memory_order_relaxed);
         TimedWait::BindThreadWaitState(&adopted->waitCount);
@@ -418,6 +427,9 @@ Pthread APS5_VABI scePthreadSelf() {
         adoptedThread->_detached = true;
         adoptedThread->_adopted = true;
         adoptedThread->threadId = std::this_thread::get_id();
+#ifdef __APPLE__
+        adoptedThread->hostThread.store(pthread_self(), std::memory_order_release);
+#endif
         SetStackFromHost(adoptedThread.get());
         currentThread = adoptedThread.get();
     }

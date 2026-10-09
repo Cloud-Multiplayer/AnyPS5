@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdio>
+#include <cstdlib>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -107,6 +108,9 @@ public:
 
     const Context context;
     const DepthTarget target;
+    // Set when the guest was seen using this memory for a different image; cleared when the same depth
+    // target is bound again. The image stays alive either way, since a recorded batch may still use it.
+    bool retired = false;
     VkImage image = VK_NULL_HANDLE;
     VkImageView view = VK_NULL_HANDLE;
     VkDeviceMemory memory = VK_NULL_HANDLE;
@@ -152,7 +156,10 @@ std::uint64_t DepthSliceBytes(VkExtent2D extent, std::uint32_t bytesPerTexel) {
 VkImageView DepthSurfaceView(const Context& context, const DepthTarget& target) {
     std::lock_guard lock(surfacesMutex());
     for (const auto& surface : surfaces()) {
-        if (surface->context.device == context.device && sameSurface(surface->target, target)) return surface->view;
+        if (surface->context.device == context.device && sameSurface(surface->target, target)) {
+            surface->retired = false;
+            return surface->view;
+        }
     }
     surfaces().push_back(std::make_unique<DepthSurface>(context, target));
     return surfaces().back()->view;
@@ -167,14 +174,32 @@ std::shared_ptr<Texture> DepthSurfaceTexture(const Context& context, std::span<c
     std::lock_guard lock(surfacesMutex());
     const auto& list = surfaces();
     const auto found = std::find_if(list.rbegin(), list.rend(), [&](const auto& surface) {
-        return surface->context.device == context.device && (surface->target.address == resource.baseAddress || (surface->target.stencilAddress != 0 && surface->target.stencilAddress == resource.baseAddress));
+        return !surface->retired && surface->context.device == context.device && (surface->target.address == resource.baseAddress || (surface->target.stencilAddress != 0 && surface->target.stencilAddress == resource.baseAddress));
     });
     return found == list.rend() ? nullptr : (*found)->Sampled(words, resource, components);
 }
 
 bool DepthSurfaceAt(std::uint64_t address) {
     std::lock_guard lock(surfacesMutex());
-    return std::any_of(surfaces().begin(), surfaces().end(), [&](const auto& surface) { return surface->target.address == address || surface->target.stencilAddress == address; });
+    return std::any_of(surfaces().begin(), surfaces().end(), [&](const auto& surface) { return !surface->retired && (surface->target.address == address || surface->target.stencilAddress == address); });
+}
+
+bool DepthSurfaceAliases(std::uint64_t address, std::uint32_t width, std::uint32_t height) {
+    std::lock_guard lock(surfacesMutex());
+    bool aliases = false;
+    for (const auto& surface : surfaces()) {
+        if (surface->retired || (surface->target.address != address && surface->target.stencilAddress != address)) continue;
+        if (surface->target.extent.width == width && surface->target.extent.height == height) {
+            aliases = true;
+            continue;
+        }
+        // A depth target is never forgotten otherwise, and titles hand a released target's memory to other
+        // images. An image of another size at the address is that reuse, not a view of the depth data.
+        surface->retired = true;
+        static const bool trace = std::getenv("APS5_TRACE_DEPTH_REUSE") != nullptr;
+        if (trace) std::fprintf(stderr, "[gpu] depth surface 0x%llx (%ux%u) retired: memory reused by a %ux%u image\n", static_cast<unsigned long long>(address), surface->target.extent.width, surface->target.extent.height, width, height);
+    }
+    return aliases;
 }
 
 }

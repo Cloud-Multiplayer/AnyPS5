@@ -2,6 +2,7 @@
 #include "ControlFlow/ControlFlowGraph.hpp"
 #include "Optimization/ShaderStageInputInfo.hpp"
 #include "RdnaDecoder/RdnaProgram.hpp"
+#include "RdnaDecoder/RdnaImageOpDecoder.hpp"
 #include "Recompiler.hpp"
 #include <algorithm>
 #include <cstdio>
@@ -52,7 +53,17 @@ inline void ValidateFixedFunctionInterpolation(const RdnaProgram& decoded,
     });
     if (!hasInterpolation && live.empty()) return;
     const BasicBlock* entry = nullptr;
-    if (cfg.blocks.size() != 1u) {
+    // With only forward branches (an early discard, an if without a loop) every path runs a subset of the
+    // instructions before a given one, in program order. The linear scan below is then valid for each path:
+    // a raw I/J register it still counts as unmodified is unmodified on all of them, and a P1/P2 pair may
+    // not span a branch (rejected while a partial is pending).
+    const bool forwardOnly = !cfg.unsupported && !cfg.irreducible && cfg.blocks.size() > 1u && std::all_of(cfg.blocks.begin(), cfg.blocks.end(), [&](const auto& block) {
+        return std::all_of(block.successors.begin(), block.successors.end(), [&](const auto id) {
+            const auto next = std::find_if(cfg.blocks.begin(), cfg.blocks.end(), [&](const auto& candidate) { return candidate.id == id; });
+            return next != cfg.blocks.end() && next->instructionBegin > block.instructionBegin;
+        });
+    });
+    if (cfg.blocks.size() != 1u && !forwardOnly) {
         // A branch after an unconditional interpolation prefix is harmless
         // only when every raw I/J register has been overwritten on entry.
         // Reject loops into the prefix and interpolation in later blocks.
@@ -64,7 +75,6 @@ inline void ValidateFixedFunctionInterpolation(const RdnaProgram& decoded,
     }
     struct Pair { std::uint32_t base, attribute, component; };
     std::map<std::uint32_t, Pair> pending;
-    bool vectorWritten = false;
     const auto plain = [](const RdnaOperand& o) {
         return !o.negate && !o.negateHi && !o.absolute && !o.clamp && !o.omod && !o.opSel && !o.opSelHi &&
                !o.dpp && !o.dpp8 && !o.explicitSdwaDst && !o.sdwaSext && o.sdwaSel == 6u;
@@ -98,8 +108,9 @@ inline void ValidateFixedFunctionInterpolation(const RdnaProgram& decoded,
         const auto writesExec = [](const RdnaOperand& o) {
             return o.kind == RdnaOperandKind::ExecLo || o.kind == RdnaOperandKind::ExecHi;
         };
-        if ((!pending.empty() || (vectorWritten && !live.empty())) &&
-            (writesExec(i.destination) || writesExec(i.destination2))) fail();
+        // P2 is lowered to an ordinary masked vector write, so EXEC only matters between a P1 and its P2,
+        // where the original computes the partial under one mask and consumes it under another.
+        if (!pending.empty() && (writesExec(i.destination) || writesExec(i.destination2))) fail();
         // The compiler schedules unrelated work between a P1 and its P2. The lowering makes P1 a no-op and
         // P2 the whole interpolated attribute, so the only state that differs from the original between the
         // two is the partial register: an instruction is harmless exactly when it neither reads nor writes
@@ -136,25 +147,38 @@ inline void ValidateFixedFunctionInterpolation(const RdnaProgram& decoded,
                     return pair.first >= operand.reg && pair.first - operand.reg < count;
                 });
             };
-            const auto sourceCount = imageRead ? std::max(4u, i.imageAddressComponents) : (i.is64Bit ? 2u : 1u);
-            const auto resultCount = imageRead ? std::max({1u, i.dataDwordCount, i.dataComponents}) : (i.is64Bit ? 2u : 1u);
+            const auto addressDwords = imageRead ? GetRdnaImageAddressDwordCount(i.imageSampleFlags, i.imageAddressComponents) : 0u;
+            const auto sourceCount = imageRead ? (i.imageNsaDwordCount != 0u ? 1u : addressDwords) : (i.is64Bit ? 2u : 1u);
+            const auto resultCount = imageRead ? i.dataDwordCount + ((i.rawWords[0] & 0x10000u) != 0u ? 1u : 0u) : (i.is64Bit ? 2u : 1u);
             for (const auto& source : {i.source0, i.source1, i.source2, i.source3})
                 if (overlapsPartial(source, sourceCount)) fail();
             if (imageRead && i.imageNsaDwordCount != 0u)
-                for (const auto reg : i.imageNsaVectorRegisters)
-                    if (pending.contains(reg)) fail();
+                for (std::uint32_t j = 0; j + 1u < addressDwords; ++j)
+                    if (pending.contains(i.imageNsaVectorRegisters[j])) fail();
             if (overlapsPartial(i.destination, resultCount) || overlapsPartial(i.destination2, resultCount)) fail();
         }
         const bool alu = i.family == RdnaInstructionFamily::VOP1 || i.family == RdnaInstructionFamily::VOP2 ||
                          i.family == RdnaInstructionFamily::VOP3 || i.family == RdnaInstructionFamily::VOP3P || i.family == RdnaInstructionFamily::VOPC;
-        const auto width = alu ? (i.is64Bit ? 2u : 1u) : std::max({4u, i.dataDwordCount, i.dataComponents, i.imageAddressComponents});
+        // An image instruction reads its address from consecutive registers, or with NSA from one register
+        // per operand (the remaining ones are checked below).
+        const bool image = i.family == RdnaInstructionFamily::MIMG;
+        const auto width = alu ? (i.is64Bit ? 2u : 1u) : i.family == RdnaInstructionFamily::EXP ? 1u : image && i.imageNsaDwordCount != 0u ? 1u : image ? std::max(1u, GetRdnaImageAddressDwordCount(i.imageSampleFlags, i.imageAddressComponents)) : std::max({4u, i.dataDwordCount, i.dataComponents, i.imageAddressComponents});
+        std::uint32_t sourceIndex = 0;
         for (const auto& source : {i.source0, i.source1, i.source2, i.source3}) {
+            if (i.family == RdnaInstructionFamily::EXP) {
+                const auto mask = i.exportIsCompressed ? 3u << (sourceIndex * 2u) : 1u << sourceIndex;
+                const bool enabled = sourceIndex < i.sourceCount && (i.exportEnableMask & mask) != 0u;
+                ++sourceIndex;
+                if (!enabled) continue;
+            }
             if (source.dpp || source.dpp8) fail();
             if (source.kind != RdnaOperandKind::VectorRegister) continue;
             for (const auto reg : live) if (reg >= source.reg && reg - source.reg < width) fail();
         }
-        for (const auto reg : i.imageNsaVectorRegisters) {
-            if (i.imageNsaDwordCount != 0u && live.contains(reg)) fail();
+        if (i.imageNsaDwordCount != 0u) {
+            const auto addressDwords = GetRdnaImageAddressDwordCount(i.imageSampleFlags, i.imageAddressComponents);
+            for (std::uint32_t j = 0; j + 1u < addressDwords; ++j)
+                if (live.contains(i.imageNsaVectorRegisters[j])) fail();
         }
         // Memory decoders record the written vector width. ALU destinations
         // forget just their first register; ambiguous wider writes reject later.
@@ -163,7 +187,6 @@ inline void ValidateFixedFunctionInterpolation(const RdnaProgram& decoded,
                                 i.family == RdnaInstructionFamily::MTBUF || i.family == RdnaInstructionFamily::FLAT || i.family == RdnaInstructionFamily::DS;
             const auto count = memory ? std::max(i.dataDwordCount, 1u) : 1u;
             for (std::uint32_t j = 0; j < count; ++j) live.erase(i.destination.reg + j);
-            vectorWritten = true;
         }
         if (i.destination2.kind == RdnaOperandKind::VectorRegister) live.erase(i.destination2.reg);
     }

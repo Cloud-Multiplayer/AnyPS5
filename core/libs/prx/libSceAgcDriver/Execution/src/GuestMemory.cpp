@@ -1279,9 +1279,32 @@ std::uint64_t storeOwn(std::uint64_t address, std::size_t bytes, const std::func
     if (GuestArena::GuestArenaHostRegionOverlaps_nid_postfix(first, static_cast<std::size_t>(stop - first))) return stampStored(tracker, store());
 #endif
     if (!walkWrites(tracker, first, stop, StampKind::Cpu)) return stampStored(tracker, store());
+#ifdef __APPLE__
+    // The watch protects pages for real here, so each page the store touches would take a fault, which is
+    // slow under Rosetta. The range is opened once instead; every page of it then counts as written by the
+    // driver, including pages the store leaves alone.
+    struct HostWrite {
+        std::uint64_t first, stop;
+        HostWrite(std::uint64_t first, std::uint64_t stop) : first(first), stop(stop) { Aps5MacBeginHostWrite(reinterpret_cast<void*>(first), static_cast<std::size_t>(stop - first)); }
+        ~HostWrite() { Aps5MacEndHostWrite(reinterpret_cast<void*>(first), static_cast<std::size_t>(stop - first)); }
+    };
+    const auto stored = [&] {
+        const HostWrite open(first, stop);
+        return store();
+    }();
+    // Only the pages the store reports are the driver's. The rest of the opened range was not written by
+    // it; stamping those as driver writes would hide a guest write that was still waiting to be noticed.
+    const auto storedFirst = stored.second > stored.first ? std::clamp(stored.first & ~(page - 1), first, stop) : first;
+    const auto storedStop = stored.second > stored.first ? std::clamp((stored.second + page - 1) & ~(page - 1), storedFirst, stop) : first;
+    if (storedFirst > first) walkWrites(tracker, first, storedFirst, StampKind::Cpu);
+    if (storedStop > storedFirst) walkWrites(tracker, storedFirst, storedStop, StampKind::Driver);
+    if (stop > storedStop) walkWrites(tracker, storedStop, stop, StampKind::Cpu);
+    return stampStored(tracker, stored);
+#else
     const auto stored = store();
     walkWrites(tracker, first, stop, StampKind::Driver);
     return stampStored(tracker, stored);
+#endif
 }
 
 std::uint64_t StoreOwnBytes(std::uint64_t address, std::size_t bytes, const std::function<void()>& store) {

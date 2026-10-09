@@ -864,6 +864,7 @@ DrawInputs prepareDrawInputs(const Context& context, const State& state, const P
             }
             KeepDrawInput(context.recorder, draw.indexAddress, copy, use, highest);
         }
+        ValidatePrimitiveRestartIndex(context, state, draw.indexSize, highest);
         Require(highest <= context.limits.maxDrawIndexedIndexValue, "index exceeds the device's indexed draw limit");
         Require(!state.stages.mesh || state.stages.mesh->inputPrimitive != 5 || !state.primitiveRestart || highest != (draw.indexSize == 2 ? 0xffffu : 0xffffffffu), "primitive restart in a triangle fan geometry draw is unsupported");
         inputs.maxIndex = highest;

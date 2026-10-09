@@ -42,6 +42,7 @@ static constexpr std::uint16_t DEVICE_SAMPLES = 512;
 // intro cutscene (2.1 measured); the device takes float and clips hard, so the mix is attenuated
 // and clamped.
 static constexpr float MASTER_GAIN = 0.5f;
+static constexpr float LIMITER_CEILING = 0.95f;
 static constexpr std::size_t OUTPUT_FRAME_BYTES = AUDIO_OUT2_OUTPUT_CHANNELS * sizeof(float);
 static constexpr std::uint32_t OUTPUT_BYTES_PER_MS = AUDIO_OUT2_SAMPLE_RATE * OUTPUT_FRAME_BYTES / 1000;
 static constexpr std::chrono::seconds PAD_PROBE_INTERVAL{2};
@@ -205,9 +206,24 @@ static void Render(AudioOut2Context& context, const AudioOut2Grain& grain) {
     }
     std::fill(context.mix.begin(), context.mix.end(), 0.0f);
     AudioOut2MixPorts(context, grain, context.mix.data(), pad, context.grain);
-    for (float& sample : context.mix) {
-        sample = std::clamp(sample * MASTER_GAIN, -1.0f, 1.0f);
-        if (AudioOut2TraceEnabled()) context.summaryPeak = std::max(context.summaryPeak, std::abs(sample));
+    // A loud moment still exceeds full scale after the attenuation, and clamping it flat is heard as fuzz.
+    // The gain follows the peak instead: it drops at once to fit a frame that would clip and recovers over
+    // about a quarter of a second. The clamp stays as a guard.
+    const float release = 1.0f / (0.25f * AUDIO_OUT2_SAMPLE_RATE);
+    for (std::size_t frame = 0; frame + AUDIO_OUT2_OUTPUT_CHANNELS <= context.mix.size(); frame += AUDIO_OUT2_OUTPUT_CHANNELS) {
+        float peak = 0.0f;
+        for (std::size_t channel = 0; channel < AUDIO_OUT2_OUTPUT_CHANNELS; channel++) peak = std::max(peak, std::abs(context.mix[frame + channel] * MASTER_GAIN));
+        if (peak * context.limiterGain > LIMITER_CEILING) {
+            context.limiterGain = LIMITER_CEILING / peak;
+            context.limitedFrames++;
+        } else {
+            context.limiterGain = std::min(1.0f, context.limiterGain + release);
+        }
+        for (std::size_t channel = 0; channel < AUDIO_OUT2_OUTPUT_CHANNELS; channel++) {
+            float& sample = context.mix[frame + channel];
+            sample = std::clamp(sample * MASTER_GAIN * context.limiterGain, -1.0f, 1.0f);
+            if (AudioOut2TraceEnabled()) context.summaryPeak = std::max(context.summaryPeak, peak);
+        }
     }
     if (pad != nullptr) {
         AudioOut2FinishPadMix(pad, context.grain);

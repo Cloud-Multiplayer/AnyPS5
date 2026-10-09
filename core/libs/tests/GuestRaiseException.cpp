@@ -23,7 +23,7 @@ int APS5_VABI sceKernelWaitSema(KernelSema sem, int need, KernelUseconds* time);
 
 static constexpr int SCE_KERNEL_ERROR_EINVAL = static_cast<int>(0x80020016);
 static constexpr int SCE_KERNEL_ERROR_ESRCH = static_cast<int>(0x80020003);
-static constexpr int SIGUSR1 = 30;
+static constexpr int GuestSignal = 30;
 static constexpr int Repeats = 100;
 
 static void Require(bool value) { if (!value) std::abort(); }
@@ -34,7 +34,7 @@ static std::atomic<std::uint64_t> handlerRsp{0};
 static std::atomic<std::uintptr_t> handlerFrame{0};
 
 static void APS5_VABI Handler(int signum, void* context) {
-    Require(signum == SIGUSR1);
+    Require(signum == GuestSignal);
     std::uint64_t rsp = 0;
     std::memcpy(&rsp, static_cast<unsigned char*>(context) + 0xf8, sizeof(rsp));
     int local = 0;
@@ -120,14 +120,14 @@ int main() {
     Require(sceKernelRaiseException(scePthreadSelf(), 11) == SCE_KERNEL_ERROR_EINVAL);
     bool rejected = false;
     try {
-        sceKernelRaiseException(scePthreadSelf(), SIGUSR1);
+        sceKernelRaiseException(scePthreadSelf(), GuestSignal);
     } catch (const std::runtime_error&) {
         rejected = true;
     }
     Require(rejected);
-    Require(sceKernelInstallExceptionHandler(SIGUSR1, reinterpret_cast<void*>(&Handler)) == 0);
+    Require(sceKernelInstallExceptionHandler(GuestSignal, reinterpret_cast<void*>(&Handler)) == 0);
 
-    Require(sceKernelRaiseException(scePthreadSelf(), SIGUSR1) == 0);
+    Require(sceKernelRaiseException(scePthreadSelf(), GuestSignal) == 0);
     Require(calls.load() == 1 && handlerThread.load() == std::this_thread::get_id());
 
     Worker busy;
@@ -135,7 +135,7 @@ int main() {
     Require(scePthreadCreate(&busyThread, nullptr, Busy, &busy, "busy") == 0);
     while (!busy.started.load()) std::this_thread::yield();
     for (int raised = 0; raised < Repeats; ++raised) {
-        Require(sceKernelRaiseException(busyThread, SIGUSR1) == 0);
+        Require(sceKernelRaiseException(busyThread, GuestSignal) == 0);
         ExpectDelivery(1 + raised, busy.id);
     }
     busy.stop.store(true);
@@ -148,7 +148,7 @@ int main() {
     while (!waiting.started.load()) std::this_thread::yield();
     std::this_thread::sleep_for(std::chrono::milliseconds(50));
     for (int raised = 0; raised < Repeats; ++raised) {
-        Require(sceKernelRaiseException(waitingThread, SIGUSR1) == 0);
+        Require(sceKernelRaiseException(waitingThread, GuestSignal) == 0);
         ExpectDelivery(1 + Repeats + raised, waiting.id);
     }
     Require(sceKernelSignalSema(waiting.sem, 1) == 0);
@@ -163,7 +163,7 @@ int main() {
     for (int round = 0; round < HostRounds; ++round) {
         while (!blocked.started.load()) std::this_thread::yield();
         std::this_thread::sleep_for(std::chrono::milliseconds(20));
-        Require(sceKernelRaiseException(blockedThread, SIGUSR1) == 0);
+        Require(sceKernelRaiseException(blockedThread, GuestSignal) == 0);
         hostLock.unlock();
         ExpectDelivery(1 + 2 * Repeats + round, blocked.id);
         while (hostAcquired.load() != round + 1) std::this_thread::yield();
@@ -184,7 +184,7 @@ int main() {
         std::this_thread::sleep_for(std::chrono::microseconds(200));
         Require(sceKernelSignalSema(leaving.sem, 1) == 0);
         for (int spin = 0; spin < round % 16 * 64; ++spin) std::this_thread::yield();
-        Require(sceKernelRaiseException(leavingThread, SIGUSR1) == 0);
+        Require(sceKernelRaiseException(leavingThread, GuestSignal) == 0);
         ExpectDelivery(1 + 2 * Repeats + HostRounds + round, leaving.id);
         leavingRound.store(round + 1);
     }
@@ -195,8 +195,8 @@ int main() {
     Require(scePthreadCreate(&finishedThread, nullptr, Finished, nullptr, "finished") == 0);
     while (!finishedReturned.load()) std::this_thread::yield();
     std::this_thread::sleep_for(std::chrono::milliseconds(50));
-    Require(sceKernelRaiseException(finishedThread, SIGUSR1) == SCE_KERNEL_ERROR_ESRCH);
+    Require(sceKernelRaiseException(finishedThread, GuestSignal) == SCE_KERNEL_ERROR_ESRCH);
     Require(scePthreadJoin(finishedThread, nullptr) == 0);
 
-    Require(sceKernelRemoveExceptionHandler(SIGUSR1) == 0);
+    Require(sceKernelRemoveExceptionHandler(GuestSignal) == 0);
 }

@@ -1,4 +1,5 @@
 #include "HostSymbols.hpp"
+#include "ImportTrace.hpp"
 
 #include <nid/NidResolver.hpp>
 
@@ -6,6 +7,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <regex>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -19,6 +21,8 @@
 namespace HostSymbols {
 
 namespace {
+std::unordered_map<std::string, std::string> sourceNames;
+std::unordered_map<std::string, void*> traceStubs;
 
 // Export name as the guest imports it (a NID, or a plain name for unpatched exports) to its address.
 // The first library to provide a name wins, as with the ELF global lookup order.
@@ -90,7 +94,10 @@ void ScanImage(const mach_header* header, std::intptr_t slide, const std::string
     }
     std::size_t added = 0;
     for (const auto& [name, exported] : Nid::ResolveNids(names, libraryName, {}))
-        if (exports.emplace(exported, addresses.at(name)).second) ++added;
+        if (exports.emplace(exported, addresses.at(name)).second) {
+            sourceNames.emplace(exported, name);
+            ++added;
+        }
     if (verbose) std::fprintf(stderr, "aps5-run: %s: %zu exports, %zu newly bound names\n", libraryName.c_str(), names.size(), added);
 }
 
@@ -119,7 +126,15 @@ void LoadLibrary(const std::filesystem::path& directory, const std::string& name
 }
 
 void* Resolve(const std::string& name) {
-    if (const auto found = exports.find(name); found != exports.end()) return found->second;
+    if (const auto found = exports.find(name); found != exports.end()) {
+        static const char* pattern = std::getenv("APS5_LOADER_TRACE");
+        if (pattern == nullptr) return found->second;
+        static const std::regex expression(pattern);
+        const auto source = sourceNames.find(name);
+        if (source == sourceNames.end() || !std::regex_search(source->second, expression)) return found->second;
+        if (const auto stub = traceStubs.find(name); stub != traceStubs.end()) return stub->second;
+        return traceStubs.emplace(name, ImportTrace::Create(source->second, found->second)).first->second;
+    }
     if (const auto found = traps.find(name); found != traps.end()) return found->second;
     return traps.emplace(name, CreateTrap(name)).first->second;
 }
