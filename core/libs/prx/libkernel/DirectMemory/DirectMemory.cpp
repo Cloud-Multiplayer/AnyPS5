@@ -336,8 +336,12 @@ void ErasePhysMappings(std::uint64_t first, std::uint64_t last) {
 
 
 void ValidatePhysicalRange(std::uint64_t phys, std::size_t len) {
+    // One lookup, then a walk: the pages of a range are neighbours in the table.
+    auto next = g_physPages.find(phys);
     for (std::size_t offset = 0; offset < len; offset += PS5_PAGE_SIZE) {
-        if (!g_physPages.contains(phys + offset)) {
+        const bool present = next != g_physPages.end() && next->first == phys + offset;
+        if (present) ++next;
+        if (!present) {
             char message[160];
             std::snprintf(message, sizeof(message), "direct memory range 0x%llx+0x%zx references unallocated physical page 0x%llx", static_cast<unsigned long long>(phys), len, static_cast<unsigned long long>(phys + offset));
             throw std::invalid_argument(message);
@@ -393,13 +397,18 @@ bool SharedBacking(std::uintptr_t address, std::size_t bytes, int* file, std::ui
 void AddMapping(std::uintptr_t address, std::size_t len, std::uint64_t phys, int nativeProt) {
     ValidatePhysicalRange(phys, len);
     EraseMappings(address, address + len);
+    auto walk = g_physPages.find(phys);
     for (std::size_t offset = 0; offset < len;) {
-        const auto& page = g_physPages.at(phys + offset);
+        if (walk == g_physPages.end() || walk->first != phys + offset) walk = g_physPages.find(phys + offset);
+        const auto& page = walk != g_physPages.end() ? walk->second : g_physPages.at(phys + offset);
         std::size_t bytes = PS5_PAGE_SIZE;
+        ++walk;
         while (offset + bytes < len) {
-            const auto& next = g_physPages.at(phys + offset + bytes);
+            if (walk == g_physPages.end() || walk->first != phys + offset + bytes) walk = g_physPages.find(phys + offset + bytes);
+            const auto& next = walk != g_physPages.end() ? walk->second : g_physPages.at(phys + offset + bytes);
             if (next.backing != page.backing || next.offset != page.offset + bytes) break;
             bytes += PS5_PAGE_SIZE;
+            ++walk;
         }
         page.backing->Map(address + offset, bytes, page.offset, nativeProt);
         g_directMappings.emplace(address + offset, DirectMapping{address + offset + bytes, phys + offset, page.backing->MemoryType(), page.backing});

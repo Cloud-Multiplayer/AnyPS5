@@ -262,7 +262,10 @@ void Driver::Submit(const Packet* packet, std::uint32_t queue) {
         syncSubmit = period % 2 == 0;
         if (reported.exchange(period) != period) std::fprintf(stderr, "[sync-submit] %s\n", syncSubmit ? "on" : "off");
     }
-    if (syncSubmit) WaitIdle();
+    // Only for the graphics queue. A compute queue submission may wait on a label that the graphics
+    // submission after it writes; holding the guest here until that wait ends would hold back the very
+    // submission that ends it, and each such wait would run into its timeout.
+    if (syncSubmit && queue == 0) WaitIdle();
 }
 
 void Driver::SuspendPoint() {

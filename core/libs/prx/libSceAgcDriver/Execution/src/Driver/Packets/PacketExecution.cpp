@@ -1,3 +1,5 @@
+#include <set>
+#include <mutex>
 #include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
 #include "ThreadOwned.hpp"
@@ -128,6 +130,24 @@ void Driver::execute(const Submission& submission) {
         if (opcode != 0x3c && opcode != 0x93 && header != RenderingWaitPacketHeader && header != FlipPacketHeader) deviceUse.lock();
 
         timing.Mark("device_lock");
+        // APS5_TRACE_WAIT_ADDRESS=1: every packet, on any queue, that names an address a WAIT_REG_MEM has
+        // waited on. Shows what (if anything) in the command streams is meant to satisfy a wait.
+        static const bool traceWaitAddress = std::getenv("APS5_TRACE_WAIT_ADDRESS") != nullptr;
+        if (traceWaitAddress) {
+            static std::mutex waitedMutex;
+            static std::set<std::uint64_t> waited;
+            const std::lock_guard waitedLock(waitedMutex);
+            const bool wait = (opcode == 0x3c || opcode == 0x93) && packet.size() >= 4;
+            if (wait) waited.insert(packet[2] | (static_cast<std::uint64_t>(packet[3]) << 32u));
+            for (std::size_t word = 1; word + 1 < packet.size(); ++word) {
+                const auto named = packet[word] | (static_cast<std::uint64_t>(packet[word + 1]) << 32u);
+                if (!waited.contains(named)) continue;
+                std::fprintf(stderr, "[wait-address] queue 0x%x submission %llu %s names 0x%llx at word %zu:", submission.queue, static_cast<unsigned long long>(submission.serial), Pm4::Name(header).c_str(), static_cast<unsigned long long>(named), word);
+                for (std::size_t i = 0; i < packet.size() && i < 10; ++i) std::fprintf(stderr, " %08x", packet[i]);
+                std::fprintf(stderr, " (value now 0x%x)\n", *reinterpret_cast<const volatile std::uint32_t*>(named));
+                break;
+            }
+        }
         GuestMemory::SetCurrentPacket(header == FlipPacketHeader ? 0xffffu : opcode, submission.queue);
         CaptureTrace::Log("packet submission=%llu queue=%x offset=%zu header=%08x words=%zu", static_cast<unsigned long long>(submission.serial), submission.queue, cursor, header, packet.size());
         if (Pm4::Predicated(header) && queue.predication.operation != 0) {
