@@ -324,6 +324,14 @@ std::vector<PreparedShaders::Entry> PrepareRegistered(const ShaderSnapshot& snap
     case 7: stage = Stage::TessellationControl; programRegister = 0x108; resourceRegister = 0x10b; break;
     default: throw std::runtime_error("AGC driver: unsupported registered shader type");
     }
+    if (std::getenv("APS5_TRACE_SHADER_ABI") != nullptr && !state.shader.contains(programRegister + 1)) {
+        std::fprintf(stderr, "[shader-abi] type=%u code=0x%llx lacks register %u; has:", static_cast<unsigned>(snapshot.type), static_cast<unsigned long long>(snapshot.codeAddress), programRegister + 1);
+        for (const auto& [offset, value] : state.shader) std::fprintf(stderr, " %x=%08x", offset, value);
+        std::fprintf(stderr, "\n");
+    }
+    // A shader whose header does not carry its program address gets it from the command stream; it can
+    // only be prepared when it is drawn.
+    if (registration && (!state.shader.contains(programRegister) || !state.shader.contains(programRegister + 1))) return {};
     const auto high = RegisterValue(state.shader, programRegister + 1);
     if ((high & ~0xffu) != 0) throw std::runtime_error("AGC driver: invalid registered program address");
     const auto address = (static_cast<std::uint64_t>(RegisterValue(state.shader, programRegister)) << 8u) | (static_cast<std::uint64_t>(high) << 40u);
@@ -705,7 +713,16 @@ void Driver::RegisterShader(const Shader* shader) {
     registered.shader = snapshot.registeredState->shader;
     registered.context = snapshot.registeredState->context;
     registered.userConfig = snapshot.registeredState->userConfig;
-    snapshot.prepared->entries = PrepareRegistered(snapshot, *localDevice, registered, true);
+    // Preparing at registration is an optimization. A shader this device cannot translate (on MoltenVK, a
+    // pixel shader the fixed-function interpolation check rejects) must not end the title here: it may never
+    // be drawn, and a draw that uses it reports the failure and is skipped.
+    try {
+        snapshot.prepared->entries = PrepareRegistered(snapshot, *localDevice, registered, true);
+    } catch (const std::exception& error) {
+        static const bool trace = std::getenv("APS5_TRACE_SHADER_ABI") != nullptr;
+        if (trace) std::fprintf(stderr, "[shader-abi] type=%u code=0x%llx not prepared at registration: %.160s\n", static_cast<unsigned>(snapshot.type), static_cast<unsigned long long>(snapshot.codeAddress), error.what());
+        snapshot.prepared->entries.clear();
+    }
     if ((snapshot.type == 0 || snapshot.type == 1) && !snapshot.prepared->entries.empty()) {
         std::vector<std::uint64_t> key;
         BuildRegisteredAbiKey(registered, *localDevice, key);
