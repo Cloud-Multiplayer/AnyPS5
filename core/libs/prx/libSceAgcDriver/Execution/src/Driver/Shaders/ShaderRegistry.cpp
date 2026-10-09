@@ -402,8 +402,13 @@ std::vector<PreparedShaders::Entry> PrepareRegisteredStrict(const ShaderSnapshot
     std::vector<std::uint32_t> userData(userCount);
     if (stage != Stage::Compute && stage != Stage::Fragment && snapshot.type != 6) vertex = Graphics::DecodeVertexStageInfo(snapshot.header, snapshot.headerAddress, userData, nullptr, true);
     const ShaderRecompiler::SwappcInfo swappc{vertex.has_value(), firstUser, userCount};
-    auto graph = ShaderRecompiler::GraphBuilder{}.Build(decoded, &swappc);
-    ShaderRecompiler::Structurizer{}.Structurize(graph);
+    // The graph was built and structurized here only to fail early; the translation does both again, and
+    // with a cached artifact neither is needed. Post-dominators of a large shader take seconds under Rosetta.
+    static const bool checkEarly = std::getenv("APS5_STRICT_DRAWS") != nullptr;
+    if (checkEarly) {
+        auto graph = ShaderRecompiler::GraphBuilder{}.Build(decoded, &swappc);
+        ShaderRecompiler::Structurizer{}.Structurize(graph);
+    }
     const std::array<ShaderRecompiler::MemoryRegion, 2> memory{{{snapshot.codeAddress, std::as_bytes(std::span(snapshot.code))}, {snapshot.headerAddress, snapshot.header}}};
     ShaderRecompiler::RecompileRequest request{{stage, address, code, snapshot.headerAddress, snapshot.header}, {wave, firstUser, userData, compute, pixel, vertex, memory, RegisteredFloatMode(snapshot)}, stage == Stage::Compute ? device.ComputeTarget(wave) : device.Target(), {0, 0, 0, 128}, graphics};
     if (graphics && graphics->mesh) request.layout.pushConstantSizeBytes = ShaderRecompiler::MeshDrawPushOffsetBytes;

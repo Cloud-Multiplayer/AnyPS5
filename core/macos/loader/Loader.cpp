@@ -835,6 +835,8 @@ int main(int count, char** arguments) {
     // SDL and the graphics driver load the Vulkan implementation named here. MoltenVK ships beside the system
     // libraries; an explicit setting wins.
     if (const auto bundled = std::filesystem::absolute(arguments[1]).parent_path() / "libs" / "libMoltenVK.dylib"; std::filesystem::exists(bundled)) setenv("SDL_VULKAN_LIBRARY", bundled.c_str(), 0);
+    // Translated shaders are kept beside the title, so a second start does not translate them again.
+    setenv("ANYPS5_SHADER_CACHE_DIR", (std::filesystem::absolute(arguments[1]).parent_path() / "shader_cache").c_str(), 0);
     auto* executable = Load(std::filesystem::absolute(arguments[1]));
     for (auto& module : modules) Relocate(*module);
     for (auto& module : modules) Protect(*module);

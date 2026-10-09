@@ -1310,40 +1310,64 @@ void Structurizer::Structurize(ControlFlowGraph& graph) const {
     }
 }
 
-void Structurizer::computeDominatorTree(ControlFlowGraph& graph) const {
-    const auto count = static_cast<std::uint32_t>(graph.blocks.size());
-    const auto all = allBlockIds(count);
-
-    for (auto& block : graph.blocks) {
-        block.dominators = block.id == graph.entryBlock ? std::vector<std::uint32_t>{block.id} : all;
-    }
-
+namespace {
+// Greatest solution of set(b) = {b} + intersection of set(n) over b's neighbours, with set(b) = {b} for a
+// root or a block without neighbours: dominators over predecessors, post-dominators over successors. The
+// sets are bit rows while iterating; a large shader has thousands of blocks, and the analyses are recomputed
+// after each structurizing step.
+template <typename TRoot, typename TNeighbours, typename TStore>
+void solveDominance(ControlFlowGraph& graph, TRoot&& root, TNeighbours&& neighbours, TStore&& store, bool reverse) {
+    const auto count = graph.blocks.size();
+    const auto words = (count + 63u) / 64u;
+    std::vector<std::uint64_t> rows(count * words, ~std::uint64_t{0});
+    const auto row = [&](std::size_t block) { return rows.data() + block * words; };
+    const auto single = [&](std::uint64_t* target, std::size_t block) {
+        std::fill(target, target + words, std::uint64_t{0});
+        target[block / 64u] |= std::uint64_t{1} << (block % 64u);
+    };
+    if (words != 0 && count % 64u != 0)
+        for (std::size_t block = 0; block < count; ++block) row(block)[words - 1] = (std::uint64_t{1} << (count % 64u)) - 1u;
+    for (std::size_t block = 0; block < count; ++block)
+        if (root(graph.blocks[block])) single(row(block), block);
+    std::vector<std::uint64_t> next(words);
     bool changed = true;
     while (changed) {
         changed = false;
-        for (auto& block : graph.blocks) {
-            if (block.id == graph.entryBlock) {
-                continue;
-            }
-
-            std::vector<std::uint32_t> next;
-            if (block.predecessors.empty()) {
-                next = {block.id};
+        for (std::size_t step = 0; step < count; ++step) {
+            const auto index = reverse ? count - 1 - step : step;
+            const auto& block = graph.blocks[index];
+            if (root(block)) continue;
+            const auto& around = neighbours(block);
+            if (around.empty()) {
+                single(next.data(), index);
             } else {
-                next = graph.blocks[block.predecessors.front()].dominators;
-                for (std::size_t i = 1; i < block.predecessors.size(); ++i) {
-                    next = intersectSorted(next, graph.blocks[block.predecessors[i]].dominators);
+                std::copy(row(around.front()), row(around.front()) + words, next.begin());
+                for (std::size_t i = 1; i < around.size(); ++i) {
+                    const auto* other = row(around[i]);
+                    for (std::size_t word = 0; word < words; ++word) next[word] &= other[word];
                 }
-                addUnique(next, block.id);
-                sortUnique(next);
+                next[index / 64u] |= std::uint64_t{1} << (index % 64u);
             }
-
-            if (next != block.dominators) {
-                block.dominators = std::move(next);
+            if (!std::equal(next.begin(), next.end(), row(index))) {
+                std::copy(next.begin(), next.end(), row(index));
                 changed = true;
             }
         }
     }
+    for (std::size_t block = 0; block < count; ++block) {
+        std::vector<std::uint32_t> members;
+        const auto* bits = row(block);
+        for (std::size_t word = 0; word < words; ++word)
+            for (auto remaining = bits[word]; remaining != 0; remaining &= remaining - 1u) members.push_back(static_cast<std::uint32_t>(word * 64u + static_cast<std::size_t>(__builtin_ctzll(remaining))));
+        store(graph.blocks[block], std::move(members));
+    }
+}
+}
+
+void Structurizer::computeDominatorTree(ControlFlowGraph& graph) const {
+    solveDominance(
+        graph, [&](const BasicBlock& block) { return block.id == graph.entryBlock; }, [](const BasicBlock& block) -> const std::vector<std::uint32_t>& { return block.predecessors; },
+        [](BasicBlock& block, std::vector<std::uint32_t> members) { block.dominators = std::move(members); }, false);
 }
 
 void Structurizer::detectNaturalLoops(ControlFlowGraph& graph) const {
@@ -1382,35 +1406,9 @@ void Structurizer::detectNaturalLoops(ControlFlowGraph& graph) const {
 }
 
 void Structurizer::computePostDominators(ControlFlowGraph& graph) const {
-    const auto count = static_cast<std::uint32_t>(graph.blocks.size());
-    const auto all = allBlockIds(count);
-
-    for (auto& block : graph.blocks) {
-        block.postDominators = block.successors.empty() ? std::vector<std::uint32_t>{block.id} : all;
-    }
-
-    bool changed = true;
-    while (changed) {
-        changed = false;
-        for (auto& block : graph.blocks) {
-            std::vector<std::uint32_t> next;
-            if (block.successors.empty()) {
-                next = {block.id};
-            } else {
-                next = graph.blocks[block.successors.front()].postDominators;
-                for (std::size_t i = 1; i < block.successors.size(); ++i) {
-                    next = intersectSorted(next, graph.blocks[block.successors[i]].postDominators);
-                }
-                addUnique(next, block.id);
-                sortUnique(next);
-            }
-
-            if (next != block.postDominators) {
-                block.postDominators = std::move(next);
-                changed = true;
-            }
-        }
-    }
+    solveDominance(
+        graph, [](const BasicBlock& block) { return block.successors.empty(); }, [](const BasicBlock& block) -> const std::vector<std::uint32_t>& { return block.successors; },
+        [](BasicBlock& block, std::vector<std::uint32_t> members) { block.postDominators = std::move(members); }, true);
 }
 
 void Structurizer::computeBackEdges(ControlFlowGraph& graph) const {

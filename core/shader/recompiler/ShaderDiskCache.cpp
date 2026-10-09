@@ -25,6 +25,9 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#ifdef __APPLE__
+#include <mach-o/dyld.h>
+#endif
 #include <string_view>
 #include <system_error>
 #include <thread>
@@ -52,10 +55,22 @@ std::filesystem::path ShaderCacheDirectory() {
 #else
     const char* directory = std::getenv("ANYPS5_SHADER_CACHE_DIR");
     if (directory != nullptr && *directory != '\0') return std::filesystem::path(directory);
+#ifdef __APPLE__
+    // No /proc here. The loader names a directory beside the relinked title (ANYPS5_SHADER_CACHE_DIR, above);
+    // without it the cache sits beside the running executable.
+    std::string executable(1024, '\0');
+    auto capacity = static_cast<std::uint32_t>(executable.size());
+    if (_NSGetExecutablePath(executable.data(), &capacity) != 0) {
+        executable.resize(capacity);
+        if (_NSGetExecutablePath(executable.data(), &capacity) != 0) return {};
+    }
+    return std::filesystem::path(executable.c_str()).parent_path() / "shader_cache";
+#else
     std::error_code error;
     const auto executable = std::filesystem::read_symlink("/proc/self/exe", error);
     if (error) return {};
     return executable.parent_path() / "shader_cache";
+#endif
 #endif
 }
 

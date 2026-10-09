@@ -10,6 +10,11 @@
 #include "SpirvBackend/SpirvSpecialization.hpp"
 #include "RdnaDecoder/RdnaDescriptorFormat.hpp"
 #include "ShaderDiskCache.hpp"
+#include <span>
+#include <string_view>
+#include <optional>
+#include <filesystem>
+#include "ShaderCacheDirectory.hpp"
 #include <list>
 #include <map>
 #include <set>
@@ -702,8 +707,15 @@ std::shared_ptr<const CompiledVariant> findOrCompileVariant(SourceEntry& source,
     const bool disk = ShaderDiskCache::Enabled() && !DebugProbeActive();
     std::vector<std::byte> diskKey;
     std::shared_ptr<const CompiledVariant> variant;
+    // A translation that failed is remembered on disk like one that succeeded: a title registers hundreds of
+    // shaders this host cannot translate, and finding that out again costs as much as translating them. The
+    // key covers the translator's version and switches, so a fix or a changed setting retries them.
+    std::filesystem::path failureRecord;
     if (disk) {
         ShaderDiskCache::BuildKey(request, HostSubgroupSize(request), diskKey);
+        failureRecord = ShaderDiskCache::EntryDirectory() / (ShaderDiskCache::EntryName(diskKey) + ".failed");
+        std::vector<std::byte> recorded;
+        if (ReadWholeFile(failureRecord, recorded) && !recorded.empty()) throw std::runtime_error(std::string(reinterpret_cast<const char*>(recorded.data()), recorded.size()));
         CompiledVariant loaded;
         if (ShaderDiskCache::Load(diskKey, loaded)) {
             loaded.layout = request.layout;
@@ -712,13 +724,31 @@ std::shared_ptr<const CompiledVariant> findOrCompileVariant(SourceEntry& source,
         }
     }
     if (variant == nullptr) {
-        auto program = source.program != nullptr ? std::move(*source.program) : PrepareResourceProgram(request);
+        const auto recordFailure = [&] {
+            if (failureRecord.empty()) return;
+            try {
+                throw;
+            } catch (const std::runtime_error& error) {
+                const std::string_view text = error.what();
+                static_cast<void>(WriteFileAtomically(failureRecord, std::as_bytes(std::span(text.data(), text.size()))));
+            } catch (...) {
+            }
+        };
+        std::optional<IrProgram> prepared;
+        try {
+            prepared.emplace(source.program != nullptr ? std::move(*source.program) : PrepareResourceProgram(request));
+        } catch (...) {
+            recordFailure();
+            throw;
+        }
+        auto program = std::move(*prepared);
         source.program.reset();
         std::exception_ptr emissionFailure;
         try {
             variant = std::make_shared<const CompiledVariant>(compileVariant(request, std::move(program), &emissionFailure));
         } catch (...) {
             if (emissionFailure != nullptr && FailureMemo()) source.emissionFailures.push_back({request.shader.codeAddress, request.layout, emissionFailure});
+            recordFailure();
             throw;
         }
         if (disk) ShaderDiskCache::Store(std::move(diskKey), variant);
