@@ -27,7 +27,7 @@ extern "C" void Aps5TraceLog(const TraceRecord* record, std::uint64_t first, std
     const int savedErrno = errno;
     const auto index = traceCount.fetch_add(1, std::memory_order_relaxed);
     if (index < traceLimit) {
-        char line[512];
+        char line[1024];
         char* cursor = line;
         const auto append = [&](const char* value, std::size_t limit) {
             for (std::size_t i = 0; i < limit && value[i] != '\0'; ++i) *cursor++ = value[i];
@@ -55,6 +55,24 @@ extern "C" void Aps5TraceLog(const TraceRecord* record, std::uint64_t first, std
         }
         append(") caller=", 9);
         hex(caller);
+        // APS5_LOADER_TRACE_STACK=<frames>: the guest's return addresses above the caller, read through the
+        // frame pointer chain while it stays inside this thread's stack.
+        static const int stackFrames = std::getenv("APS5_LOADER_TRACE_STACK") != nullptr ? std::atoi(std::getenv("APS5_LOADER_TRACE_STACK")) : 0;
+        if (stackFrames > 0) {
+            const auto top = reinterpret_cast<std::uintptr_t>(pthread_get_stackaddr_np(pthread_self()));
+            const auto bottom = top - pthread_get_stacksize_np(pthread_self());
+            // The entry stub saved the guest's frame pointer in the frame that called this function.
+            auto frame = *static_cast<const std::uintptr_t*>(__builtin_frame_address(1));
+            append(" stack=", 7);
+            for (int depth = 0; depth < stackFrames && depth < 24; ++depth) {
+                if (frame < bottom || frame + 16 > top || (frame & 7) != 0) break;
+                const auto* words = reinterpret_cast<const std::uintptr_t*>(frame);
+                if (depth != 0) *cursor++ = ',';
+                hex(words[1]);
+                if (words[0] <= frame) break;
+                frame = words[0];
+            }
+        }
         *cursor++ = '\n';
         const auto result = write(traceFd, line, static_cast<std::size_t>(cursor - line));
         (void)result;

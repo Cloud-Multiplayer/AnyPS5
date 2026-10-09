@@ -1,3 +1,5 @@
+#include <cstring>
+#include <vector>
 #include <set>
 #include <mutex>
 #include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
@@ -146,6 +148,44 @@ void Driver::execute(const Submission& submission) {
                 for (std::size_t i = 0; i < packet.size() && i < 10; ++i) std::fprintf(stderr, " %08x", packet[i]);
                 std::fprintf(stderr, " (value now 0x%x)\n", *reinterpret_cast<const volatile std::uint32_t*>(named));
                 break;
+            }
+        }
+        // APS5_AUDIT_LABELS=1: every immediate RELEASE_MEM label is looked at again two flips later; a label
+        // whose memory never took the value is one the title is still waiting for.
+        static const bool auditLabels = std::getenv("APS5_AUDIT_LABELS") != nullptr;
+        if (auditLabels) {
+            struct Audited { std::uint64_t address, value; std::uint32_t bytes, queue; std::uint64_t flip; std::uint32_t control; };
+            static std::mutex auditMutex;
+            static std::vector<Audited> audited;
+            static std::uint64_t flips = 0, written = 0, kept = 0, lost = 0;
+            const std::lock_guard auditLock(auditMutex);
+            // A later packet that names the address means the title is using the label again; whatever it holds
+            // from then on says nothing about the earlier write.
+            if (!audited.empty() && opcode != 0x49)
+                for (std::size_t word = 1; word + 1 < packet.size() && word < 8; ++word) {
+                    const auto named = packet[word] | (static_cast<std::uint64_t>(packet[word + 1]) << 32u);
+                    if (named < 0x10000) continue;
+                    std::erase_if(audited, [&](const Audited& label) { return label.address == named; });
+                }
+            if (opcode == 0x49 && packet.size() >= 7) {
+                const auto select = packet[2] >> 29u;
+                const auto renamed = packet[3] | (static_cast<std::uint64_t>(packet[4]) << 32u);
+                std::erase_if(audited, [&](const Audited& label) { return label.address == renamed; });
+                const auto target = packet[3] | (static_cast<std::uint64_t>(packet[4]) << 32u);
+                if ((select == 1 || select == 2) && target != 0) audited.push_back({target, select == 1 ? packet[5] : packet[5] | (static_cast<std::uint64_t>(packet[6]) << 32u), select == 1 ? 4u : 8u, submission.queue, flips, packet[1]});
+                ++written;
+            }
+            if (header == FlipPacketHeader) {
+                ++flips;
+                std::erase_if(audited, [&](const Audited& label) {
+                    if (label.flip + 2 > flips) return false;
+                    std::uint64_t now = 0;
+                    std::memcpy(&now, reinterpret_cast<const void*>(label.address), label.bytes);
+                    if (now == label.value) ++kept;
+                    else if (++lost <= 40) std::fprintf(stderr, "[label-audit] queue 0x%x label 0x%llx expected 0x%llx holds 0x%llx (control %08x)\n", label.queue, static_cast<unsigned long long>(label.address), static_cast<unsigned long long>(label.value), static_cast<unsigned long long>(now), label.control);
+                    return true;
+                });
+                if (flips % 20 == 0) std::fprintf(stderr, "[label-audit] after %llu flips: %llu label packets, %llu hold their value, %llu do not\n", static_cast<unsigned long long>(flips), static_cast<unsigned long long>(written), static_cast<unsigned long long>(kept), static_cast<unsigned long long>(lost));
             }
         }
         GuestMemory::SetCurrentPacket(header == FlipPacketHeader ? 0xffffu : opcode, submission.queue);
