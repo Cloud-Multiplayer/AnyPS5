@@ -1101,6 +1101,62 @@ void verifyInterleavedInterpolation() {
     validateExport(0xf8001c03u, 2u);
     rejected([&] { validateExport(0xf8001803u, 2u); });
     rejected([&] { validateExport(0xf8001c0fu, 2u); });
+
+    const auto validateDpp = [&](bool overwriteInputs, bool dpp8) {
+        const std::array<std::uint32_t, 4> code{0x7e000280u, 0x7e020280u, 0x7e040200u, 0xbf810000u};
+        auto program = RdnaInstructionDecoder{}.Decode(code);
+        auto& source = program.instructions[2].source0;
+        source.dpp = !dpp8;
+        source.dpp8 = dpp8;
+        if (!overwriteInputs) program.instructions.erase(program.instructions.begin(), program.instructions.begin() + 2);
+        ValidateFixedFunctionInterpolation(program, GraphBuilder{}.Build(program), pixel);
+    };
+    for (const bool dpp8 : {false, true}) {
+        validateDpp(true, dpp8);
+        rejected([&] { validateDpp(false, dpp8); });
+    }
+}
+
+void verifyUnusedInterpolationInputs() {
+    using namespace ShaderRecompiler;
+    const auto compile = [](std::span<const std::uint32_t> code) {
+        const std::array<std::uint32_t, 2> userData{};
+        ShaderPixelStageInfo pixel{};
+        pixel.inputAddr = PixelInputBit(PixelInput::PerspectiveCenter);
+        pixel.hasPerspectiveCenterVgpr = true;
+        pixel.targetOutputMode[0] = 9u;
+        pixel.targetExportMapping[0] = 0xe4u;
+        RecompileRequest request{};
+        request.shader = {ShaderStage::Fragment, 0x30000u, code, 0, {}};
+        request.context.waveSize = 64;
+        request.context.userData = userData;
+        request.context.pixel = pixel;
+        request.target.vulkanVersion = 0x00401000u;
+        request.target.spirvVersion = 0x00010300u;
+        request.target.subgroupSize = 64;
+        request.layout.pushConstantSizeBytes = 128;
+        request.useCache = false;
+        return Recompile(request);
+    };
+    const std::array<std::uint32_t, 10> branch{
+        0xbf068000u, 0xbf840003u, 0x7e000280u, 0x7e020280u, 0xbf820002u,
+        0x7e000281u, 0x7e020281u, 0xf800180fu, 0x00000000u, 0xbf810000u};
+    require(!compile(branch).spirv.empty(), "unused I/J inputs: overwrites in both branches were rejected");
+    auto skippedWrite = branch;
+    skippedWrite[5] = 0x7e080281u;
+    expectFailure([&] { static_cast<void>(compile(skippedWrite)); }, "live raw I/J", "unused I/J inputs: a branch bypassed the overwrite");
+    const std::array<std::uint32_t, 7> unused{
+        0xbf068000u, 0xbf840001u, 0xbf82fffdu, 0x7e080280u, 0xf800180fu, 0x04040404u, 0xbf810000u};
+    require(!compile(unused).spirv.empty(), "unused I/J inputs: a loop retaining unused inputs was rejected");
+    const std::array<std::uint32_t, 4> disabledExport{0x7e080280u, 0xf8001801u, 0x00000004u, 0xbf810000u};
+    require(!compile(disabledExport).spirv.empty(), "unused I/J inputs: disabled export components were treated as live reads");
+    auto enabledExport = disabledExport;
+    enabledExport[1] = 0xf8001803u;
+    expectFailure([&] { static_cast<void>(compile(enabledExport)); }, "live raw I/J", "unused I/J inputs: an enabled export read an unsupported input");
+    const std::array<std::uint32_t, 8> masked{
+        0xbe82047eu, 0xbefe0400u, 0x7e000280u, 0x7e020280u, 0xbefe0402u,
+        0xf800180fu, 0x00000000u, 0xbf810000u};
+    expectFailure([&] { static_cast<void>(compile(masked)); }, "live raw I/J", "unused I/J inputs: masked overwrites lost the restored lanes' raw inputs");
 }
 
 void verifyPixelInputs() {
@@ -1450,6 +1506,10 @@ void verifyUnnormalizedSamplers() {
     pixel.context.userDataBaseRegister = 0;
     pixel.context.userData = pixelData;
     pixel.context.pixel = twoParameterPixel();
+    pixel.context.pixel->inputAddr = PixelInputBit(PixelInput::PositionX) | PixelInputBit(PixelInput::PositionY) | PixelInputBit(PixelInput::PositionZ);
+    pixel.context.pixel->hasPerspectiveCenterVgpr = false;
+    pixel.context.pixel->noPerspective = false;
+    pixel.context.pixel->posX = pixel.context.pixel->posY = pixel.context.pixel->posZ = true;
     pixel.target.vulkanVersion = 0x00401000u;
     pixel.target.spirvVersion = 0x00010300u;
     pixel.target.subgroupSize = 64;
@@ -1819,6 +1879,7 @@ int main(int argc, char** argv) {
         verifyHalfWaveReduction();
         verifyMeshConfiguration();
         verifyInterleavedInterpolation();
+        verifyUnusedInterpolationInputs();
         verifyPixelInputs();
         verifyPixelRequestSerialization();
         verifyLegacyPixelRequests();

@@ -2,6 +2,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include <atomic>
+#include <cstdio>
+#include <cstdlib>
 #include <cstdint>
 #include <string_view>
 #include "SceTypes.hpp"
@@ -82,7 +85,19 @@ Bool APS5_VABI sceAvPlayerGetVideoData(AvPlayerInternal* h, AvPlayerFrameInfo* v
 
 Bool APS5_VABI sceAvPlayerGetVideoDataEx(AvPlayerInternal* h, AvPlayerFrameInfoEx* video_info) {
     if (!h || !video_info) return false;
-    return ToPlayer(h)->GetVideoData(*video_info);
+    const bool available = ToPlayer(h)->GetVideoData(*video_info);
+    static const bool trace = std::getenv("APS5_TRACE_AVPLAYER") != nullptr;
+    if (available && trace) {
+        static std::atomic<std::uint64_t> frames{0};
+        const auto count = frames.fetch_add(1, std::memory_order_relaxed);
+        if (count < 64 || count % 64 == 0) {
+            const auto& video = video_info->details.video;
+            std::fprintf(stderr, "[avplayer] player=%p frame=%llu timestamp=%llu clock=%llu rate=%.3f size=%ux%u pitch=%u buffer=%p\n", h,
+                static_cast<unsigned long long>(count), static_cast<unsigned long long>(video_info->timestamp),
+                static_cast<unsigned long long>(ToPlayer(h)->CurrentTime()), video.framerate, video.width, video.height, video.pitch, video_info->p_data);
+        }
+    }
+    return available;
 }
 
 AvPlayerInternal* APS5_VABI sceAvPlayerInit(AvPlayerInitData* init) {

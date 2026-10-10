@@ -612,6 +612,9 @@ void CheckVideoPicture(const AvPlayerFrameInfoEx& info) {
     Check(video.width == 112 && video.height == 64 && video.pitch == Pitch, "unexpected frame geometry");
     Check(video.crop_left_offset == 0 && video.crop_top_offset == 0 && video.crop_right_offset == Pitch - Width && video.crop_bottom_offset == 4, "unexpected crop offsets");
     Check(video.luma_bit_depth == 8 && video.chroma_bit_depth == 8, "unexpected bit depth");
+    double wireFrameRate = 0;
+    std::memcpy(&wireFrameRate, reinterpret_cast<const std::uint8_t*>(&info) + 72, sizeof(wireFrameRate));
+    Check(std::fabs(wireFrameRate - FrameRate) < 0.01, "missing frame rate at the guest ABI offset");
     Check(std::fabs(video.aspect_ratio - static_cast<float>(Width) / Height) < 0.01f, "unexpected aspect ratio");
     Check(std::memcmp(video.language_code, "eng", 4) == 0, "missing video language");
     const int index = FrameIndex(info.timestamp);
@@ -686,6 +689,7 @@ void CheckStreamInfoEx(AvPlayerInternal* player) {
             Check(video.width == 112 && video.height == 64 && video.pitch == Pitch, "unexpected extended video geometry");
             Check(video.crop_left_offset == 0 && video.crop_top_offset == 0 && video.crop_right_offset == Pitch - Width && video.crop_bottom_offset == 4, "unexpected extended crop offsets");
             Check(video.luma_bit_depth == 8 && video.chroma_bit_depth == 8 && !video.video_full_range_flag, "unexpected extended video format");
+            Check(std::fabs(video.framerate - FrameRate) < 0.01, "unexpected extended stream frame rate");
             Check(std::fabs(video.aspect_ratio - static_cast<float>(Width) / Height) < 0.01f, "unexpected extended aspect ratio");
             Check(std::memcmp(video.language_code, "eng", 4) == 0, "unexpected extended video language");
         } else {
@@ -993,6 +997,33 @@ void TestHandedOutFramesStayIntact() {
     Check(sceAvPlayerClose(player) == 0, "close failed");
 }
 
+void TestUnsyncedVideoLoopClock() {
+    Events events;
+    auto init = InitData(&events);
+    auto* player = sceAvPlayerInit(&init);
+    Check(player != nullptr, "loop-clock init failed");
+    Check(sceAvPlayerSetAvSyncMode(player, 1) == 0, "loop-clock sync mode failed");
+    Check(sceAvPlayerSetLooping(player, 1) == 0, "loop-clock looping failed");
+    Check(sceAvPlayerAddSource(player, "/app0/avplayer.mp4") == 0, "loop-clock source failed");
+    Check(sceAvPlayerEnableStream(player, VideoStream) == 0, "loop-clock video stream failed");
+    Check(sceAvPlayerStart(player) == 0, "loop-clock start failed");
+    AvPlayerFrameInfoEx frame{};
+    for (int index = 0; index < FrameCount; ++index) {
+        Check(WaitFor([&] { return sceAvPlayerGetVideoDataEx(player, &frame) != 0; }), "loop-clock missing frame");
+        Check(FrameIndex(frame.timestamp) == index, "loop-clock skipped or wrapped a frame early");
+    }
+    Check(!events.Seen(EventWarning, LoopingBack), "loop warning fired while decoding ahead");
+    const auto clock = sceAvPlayerCurrentTime(player);
+    Check(clock < 700, "no-sync unexpectedly paced individual video frames");
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    Check(!sceAvPlayerGetVideoDataEx(player, &frame), "no-sync loop wrapped before the previous iteration finished");
+    Check(sceAvPlayerCurrentTime(player) >= clock, "decode-ahead reset the playback clock");
+    Check(WaitFor([&] { return sceAvPlayerGetVideoDataEx(player, &frame) != 0; }), "loop-clock did not wrap at playback end");
+    Check(frame.timestamp == 0, "loop-clock wrapped to the wrong timestamp");
+    Check(WaitFor([&] { return events.Seen(EventWarning, LoopingBack); }), "playback loop warning missing");
+    Check(sceAvPlayerClose(player) == 0, "loop-clock close failed");
+}
+
 }
 
 int main() {
@@ -1005,6 +1036,7 @@ int main() {
         TestOptionalVideoBuffersRespectMemoryLimit();
         TestFileReplacementAutoStart();
         TestHandedOutFramesStayIntact();
+        TestUnsyncedVideoLoopClock();
         std::puts("AvPlayer tests passed");
         return 0;
     } catch (const std::exception& error) {

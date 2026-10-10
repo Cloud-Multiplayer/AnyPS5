@@ -10,8 +10,8 @@ int main() {
     const std::array<std::uint32_t, 3> code{0xf80008cfu, 0u, 0xbf810000u};
     ShaderPixelStageInfo pixel{};
     pixel.interpolatorCount = 0;
-    pixel.inputAddr = 0x2;
-    pixel.hasPerspectiveCenterVgpr = true;
+    pixel.inputAddr = PixelInputBit(PixelInput::PositionX);
+    pixel.posX = true;
     pixel.targetOutputMode[0] = 9;
     pixel.targetExportMapping.fill(0xe4u);
     RecompileRequest request{};

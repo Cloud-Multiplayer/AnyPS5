@@ -171,7 +171,7 @@ inline void ValidateFixedFunctionInterpolation(const RdnaProgram& decoded,
                 ++sourceIndex;
                 if (!enabled) continue;
             }
-            if (source.dpp || source.dpp8) fail();
+            if ((source.dpp || source.dpp8) && !live.empty()) fail();
             if (source.kind != RdnaOperandKind::VectorRegister) continue;
             for (const auto reg : live) if (reg >= source.reg && reg - source.reg < width) fail();
         }

@@ -137,6 +137,8 @@ void TranslationContext::eXP(const RdnaInstruction& inst) {
     std::array<IrValue*, 4> components{&ir.Constant(0u), &ir.Constant(0u), &ir.Constant(0u), &ir.Constant(0u)};
     const std::uint32_t sourceCount = std::min(inst.sourceCount, 4u);
     for (std::uint32_t source = 0u; source < sourceCount; ++source) {
+        const auto mask = inst.exportIsCompressed ? 3u << (source * 2u) : 1u << source;
+        if ((inst.exportEnableMask & mask) == 0u) continue;
         components[source] = &readRawU32(plainOperand(sourceAt(inst, source))).Value();
     }
     IrValue& data = ir.Emit(IrOpcode::CompositeConstructU32x4, IrType::U32x4, {components[0], components[1], components[2], components[3]});

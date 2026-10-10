@@ -505,9 +505,12 @@ private:
         if (paused && front.epoch <= clockEpoch) return false;
         if (front.epoch > clockEpoch) {
             if (synced && audioDriving && speed == NormalSpeed) return false;
-            if (synced && front.seamless && presented && presentationClock.Now() < static_cast<double>(lastPresented + frameDuration())) return false;
+            // No-sync permits decoding ahead within this iteration, but a queued loop must not
+            // reset the playback clock before the last frame of the current iteration is due.
+            if (front.seamless && presented && presentationClock.Now() < static_cast<double>(lastPresented + frameDuration())) return false;
             presentationClock.Rebase(static_cast<double>(front.info.timestamp));
             clockEpoch = front.epoch;
+            if (front.seamless) events.OnWarning(SCE_AVPLAYER_ERROR_WAR_LOOPING_BACK);
         }
         if (synced) {
             const auto now = presentationClock.Now();
@@ -526,6 +529,7 @@ private:
         while (!frames.empty() && frames.front().epoch < minEpoch) recycleFront(audio);
         if (frames.empty()) return false;
         const auto epoch = frames.front().epoch;
+        if (epoch > clockEpoch && epoch > minEpoch) events.OnWarning(SCE_AVPLAYER_ERROR_WAR_LOOPING_BACK);
         present(audio, info);
         audioDriving = true;
         clockEpoch = std::max(clockEpoch, epoch);
@@ -575,6 +579,9 @@ private:
             picture.luma_bit_depth = 8;
             picture.chroma_bit_depth = 8;
             picture.video_full_range_flag = parameters->color_range == AVCOL_RANGE_JPEG;
+            picture.framerate = streamFrameRate(stream);
+            picture.colour_primaries = parameters->color_primaries;
+            picture.transfer_characteristics = parameters->color_trc;
         } else {
             auto& sound = info.details.audio;
             sound.channel_count = basic.details.audio.channel_count;
@@ -683,6 +690,11 @@ private:
         }
     }
 
+    static double streamFrameRate(const AVStream& stream) {
+        const auto rate = stream.avg_frame_rate.num > 0 && stream.avg_frame_rate.den > 0 ? stream.avg_frame_rate : stream.r_frame_rate;
+        return rate.num > 0 && rate.den > 0 ? av_q2d(rate) : 0.0;
+    }
+
     std::uint64_t frameDuration() const {
         const auto* stream = format->streams[video.stream];
         const auto rate = stream->avg_frame_rate.num > 0 && stream->avg_frame_rate.den > 0 ? stream->avg_frame_rate : stream->r_frame_rate;
@@ -787,7 +799,6 @@ private:
                         pushAll(PacketKind::Drain, demuxEpoch, 0);
                     }
                     condition.notify_all();
-                    events.OnWarning(SCE_AVPLAYER_ERROR_WAR_LOOPING_BACK);
                     continue;
                 }
                 {
@@ -976,6 +987,9 @@ private:
         info.details.video.luma_bit_depth = 8;
         info.details.video.chroma_bit_depth = 8;
         info.details.video.video_full_range_flag = frame.color_range == AVCOL_RANGE_JPEG;
+        info.details.video.framerate = streamFrameRate(*format->streams[index]);
+        info.details.video.colour_primaries = frame.color_primaries;
+        info.details.video.transfer_characteristics = frame.color_trc;
         publish(decoder, output);
         return true;
     }

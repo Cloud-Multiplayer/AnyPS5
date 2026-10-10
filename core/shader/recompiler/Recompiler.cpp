@@ -176,6 +176,21 @@ IrProgram PrepareResourceProgram(const RecompileRequest& request) {
         deadCodeEliminator.Eliminate(program);
     }
 
+    // Shaders without interpolation instructions may leave their unused I/J inputs live across branches
+    // and loops. SSA and dead-code elimination prove whether any original value reaches a live use,
+    // including a masked write's preserved lanes. Such values cannot be supplied by the native fallback.
+    if (stageKind == ShaderStageKind::Pixel && !request.target.fragmentShaderBarycentricEnabled) {
+        for (const auto& block : program.Blocks()) {
+            for (const auto* instruction : block->Instructions()) {
+                if (instruction->Opcode() != IrOpcode::GetBuiltin) continue;
+                const auto kind = static_cast<StageInputKind>(instruction->Argument(0)->Resolve()->ImmediateU32());
+                if (kind == StageInputKind::BaryCoordSmooth || kind == StageInputKind::BaryCoordNoPerspective) {
+                    throw std::runtime_error("fixed-function interpolation cannot supply live raw I/J inputs");
+                }
+            }
+        }
+    }
+
     constexpr SrtWalker srtWalker;
     srtWalker.BuildPlan(program);
     deadCodeEliminator.Eliminate(program);
@@ -955,6 +970,13 @@ auto recompileReporting(const RecompileRequest& request, Impl&& impl) -> decltyp
     } catch (const std::exception& e) {
         constexpr auto requestSerializer = RequestSerializer{};
         const auto inputInfo = "\nRecompileRequest:\n" + requestSerializer.Serialize(request);
+        if (const char* dump = std::getenv("APS5_DUMP_IR")) {
+            char address[32];
+            std::snprintf(address, sizeof(address), "%llx", static_cast<unsigned long long>(request.shader.codeAddress));
+            if (std::string_view(dump) == "all" || std::string_view(dump).find(address) != std::string_view::npos) {
+                std::fprintf(stderr, "[shader-request] code=0x%s error=%s%s\n", address, e.what(), inputInfo.c_str());
+            }
+        }
         throw std::runtime_error(std::string("ShaderRecompiler::Recompile: ") + e.what() + inputInfo);
     } catch (...) {
         throw std::runtime_error("ShaderRecompiler::Recompile: unknown exception");

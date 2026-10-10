@@ -615,7 +615,7 @@ struct AvPlayerVideoEx {
     std::uint32_t height;
     float aspect_ratio;
     std::uint8_t language_code[4];
-    std::uint32_t framerate;
+    std::uint8_t reserved[4];
     std::uint32_t crop_left_offset;
     std::uint32_t crop_right_offset;
     std::uint32_t crop_top_offset;
@@ -624,10 +624,15 @@ struct AvPlayerVideoEx {
     std::uint8_t luma_bit_depth;
     std::uint8_t chroma_bit_depth;
     bool video_full_range_flag;
-    std::uint8_t reserved1[37];
+    std::uint8_t reserved1[5];
+    double framerate;
+    std::uint32_t colour_primaries;
+    std::uint32_t transfer_characteristics;
+    std::uint8_t reserved2[16];
 };
 static_assert(sizeof(AvPlayerVideoEx) == 80);
 static_assert(offsetof(AvPlayerVideoEx, crop_left_offset) == 20 && offsetof(AvPlayerVideoEx, pitch) == 36);
+static_assert(offsetof(AvPlayerVideoEx, framerate) == 48 && offsetof(AvPlayerVideoEx, colour_primaries) == 56);
 
 struct AvPlayerTimedTextEx {
     std::uint8_t language_code[4];

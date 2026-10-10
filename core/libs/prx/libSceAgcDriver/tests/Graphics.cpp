@@ -2195,8 +2195,8 @@ constexpr std::array<std::uint32_t, 12> OrderedBdaPixelCode{0x7e040f00u, 0x7e060
 
 AgcDriver::QueueState orderedPixelQueue(std::uint32_t shaderControl) {
     auto queue = makeState();
-    queue.context[0x1b3] = 0x2u;
-    queue.context[0x1b4] = 0x2u;
+    queue.context[0x1b3] = ShaderRecompiler::PixelInputBit(ShaderRecompiler::PixelInput::PositionX);
+    queue.context[0x1b4] = queue.context[0x1b3];
     queue.context[0x203] = shaderControl;
     return queue;
 }

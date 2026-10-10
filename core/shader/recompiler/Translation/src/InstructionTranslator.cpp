@@ -158,7 +158,7 @@ void includeInstructionVectorRegisters(const RdnaInstruction& instruction, std::
     }
 }
 
-void emitEntryPrologue(IrProgram& program, IrBlock& entryBlock, const TranslateOptions& options) {
+void emitEntryPrologue(IrProgram& program, IrBlock& entryBlock, const TranslateOptions& options, bool rawPixelInputs) {
     IrBuilder entryIr(program);
     entryIr.SetInsertionPoint(entryBlock);
 
@@ -310,7 +310,7 @@ void emitEntryPrologue(IrProgram& program, IrBlock& entryBlock, const TranslateO
         const auto* ps = options.inputInfo.pixel;
         const auto vgpr = [&](PixelInput input) { return ps->psInputVgpr[static_cast<std::uint32_t>(input)]; };
         const auto loaded = [&](PixelInput input) { return vgpr(input) != ShaderPixelInputInfo::NoPixelInputVgpr; };
-        if (options.fragmentShaderBarycentricEnabled) {
+        if (options.fragmentShaderBarycentricEnabled || rawPixelInputs) {
             for (const auto [input, kind] : {std::pair{PixelInput::PerspectiveCenter, StageInputKind::BaryCoordSmooth}, std::pair{PixelInput::PerspectiveCentroid, StageInputKind::BaryCoordSmooth},
                                              std::pair{PixelInput::LinearCenter, StageInputKind::BaryCoordNoPerspective}, std::pair{PixelInput::LinearCentroid, StageInputKind::BaryCoordNoPerspective}}) {
                 if (!loaded(input)) continue;
@@ -369,7 +369,11 @@ IrProgram InstructionTranslator::Translate(const RdnaProgram& decoded, const Con
         }
     }
 
-    if (options.stage == ShaderStageKind::Pixel && !options.fragmentShaderBarycentricEnabled) {
+    const bool rawPixelInputs = options.stage == ShaderStageKind::Pixel && !options.fragmentShaderBarycentricEnabled &&
+        std::none_of(decoded.instructions.begin(), decoded.instructions.end(), [](const auto& instruction) {
+            return instruction.op == RdnaOpcode::VInterpP1F32 || instruction.op == RdnaOpcode::VInterpP2F32 || instruction.op == RdnaOpcode::VInterpMovF32;
+        });
+    if (options.stage == ShaderStageKind::Pixel && !options.fragmentShaderBarycentricEnabled && !rawPixelInputs) {
         ValidateFixedFunctionInterpolation(decoded, cfg, *options.inputInfo.pixel);
     }
     IrProgram program;
@@ -431,7 +435,7 @@ IrProgram InstructionTranslator::Translate(const RdnaProgram& decoded, const Con
     }
     blocks.front()->AddBranch(blocks[blockIndices.at(cfg.blocks.front().id)]);
 
-    emitEntryPrologue(program, *blocks.front(), options);
+    emitEntryPrologue(program, *blocks.front(), options, rawPixelInputs);
 
     for (const auto& cfgBlock : cfg.blocks) {
         const auto typedIndex = blockIndices.at(cfgBlock.id);

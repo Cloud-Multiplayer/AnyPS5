@@ -350,6 +350,12 @@ int main() {
             case IrOpcode::LoadBufferU32:
                 b.keep(b.select(exec, b.emit(opcode, IrType::U32, {&b.emit(IrOpcode::GetBufferResource, IrType::BufferResource, {}), &written, &b.constant(0u), &b.constant(0u), &active}), old));
                 break;
+            case IrOpcode::ImageRead:
+                b.keep(b.emit(IrOpcode::CompositeExtractU32x4, IrType::U32, {&b.emit(opcode, IrType::U32x4, {&b.emit(IrOpcode::GetImageResource, IrType::ImageResource, {}), &b.emit(IrOpcode::MakeImageAddress, IrType::ImageAddress, {&written}), &active}), &b.constant(0u)}));
+                break;
+            case IrOpcode::ImageWrite:
+                b.emit(opcode, IrType::Void, {&b.emit(IrOpcode::GetImageResource, IrType::ImageResource, {}), &b.emit(IrOpcode::MakeImageAddress, IrType::ImageAddress, {&old}), &b.emit(IrOpcode::CompositeConstructU32x4, IrType::U32x4, {&written, &old, &old, &old}), &active});
+                break;
             default:
                 b.emit(opcode, IrType::Void, {&b.emit(IrOpcode::CompositeConstructU32x4, IrType::U32x4, {&written, &old, &old, &old}), &active});
                 break;
@@ -368,6 +374,13 @@ int main() {
 
     passed &= run("a value used as a store's exec keeps the select", [&] {
         return !guarded(IrOpcode::WriteSharedU32, true, true);
+    });
+
+    passed &= run("image loads and stores discard old lanes only under the write's exec", [&] {
+        for (const auto opcode : {IrOpcode::ImageRead, IrOpcode::ImageWrite}) {
+            if (!guarded(opcode, true, false) || guarded(opcode, false, false) || guarded(opcode, true, true)) return false;
+        }
+        return true;
     });
 
     passed &= run("an atomic keeps the select", [&] {
