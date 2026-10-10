@@ -1035,7 +1035,15 @@ void FlushForAccess(std::uint64_t address, std::size_t bytes) {
     // publish is all FlushPending would do (one registry scan, not two).
     bool stored = false;
     std::size_t images = 0, evicted = 0;
-    const bool kept = !HookFlushCpuBlocks() && StorageTexture::AccessKeptByCpu(address, bytes, &images, &evicted);
+    // APS5_MIRROR_KEEPS_IMAGES=1: the refresh of an address-space mirror leaves storage images pending
+    // over its range where they are. The mirror exists for what a shader reads through raw pointers
+    // (descriptor tables, constants); a title that keeps its compute targets in the same allocation
+    // otherwise has every one of them written back to guest memory and compared for each such dispatch.
+    // A shader that reads those texels through a pointer would then see the bytes from before the GPU
+    // wrote them.
+    static const bool mirrorKeepsImages = std::getenv("APS5_MIRROR_KEEPS_IMAGES") != nullptr;
+    const bool keptForMirror = mirrorKeepsImages && site == GuestMemory::ReadSite::MirrorRefresh;
+    const bool kept = keptForMirror || (!HookFlushCpuBlocks() && StorageTexture::AccessKeptByCpu(address, bytes, &images, &evicted));
     if (kept || (images == 0 && !HookFlushCpuBlocks())) {
         published = StorageTexture::PublishShadowsOnly(address, bytes, scope);
         if (kept && HookSyncProfiled()) CountRecordedStoreSkip(RecordedStoreKey(), evicted);

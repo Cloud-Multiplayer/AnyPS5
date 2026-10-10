@@ -747,7 +747,9 @@ void ProfileOnce(unsigned seconds) {
         for (const auto& [name, hits] : counts) sorted.emplace_back(hits, name);
         std::sort(sorted.rbegin(), sorted.rend());
         // A thread that only ever waits in one place is not interesting.
-        if (sorted.empty() || sorted[0].first * 100 >= threadTotals[thread] * 97) continue;
+        // APS5_LOADER_PROFILE_ALL=1 lists those too: for a stall, where each thread waits is the answer.
+        static const bool all = std::getenv("APS5_LOADER_PROFILE_ALL") != nullptr;
+        if (sorted.empty() || (!all && sorted[0].first * 100 >= threadTotals[thread] * 97)) continue;
         char name[64] = "";
         pthread_getname_np(thread, name, sizeof(name));
         std::fprintf(stderr, " thread %p \"%s\" (%zu samples)\n", static_cast<void*>(thread), name, threadTotals[thread]);
