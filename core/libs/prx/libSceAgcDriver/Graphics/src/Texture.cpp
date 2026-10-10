@@ -1549,11 +1549,35 @@ void StorageTexture::upload(const std::vector<bool>* layers) {
         if (profile) LookupOutcomes::Add(LookupOutcomes::UploadClear, start);
         return;
     }
-    if (const auto* import = uploadedKeys == DccKeys::Uncompressed ? HostImportFor(context, descriptor.baseAddress, static_cast<std::size_t>(guestBytes)) : nullptr) {
+    static const bool uploadCopies = std::getenv("APS5_STORAGE_UPLOAD_COPIES") != nullptr;
+    if (const auto* import = uploadedKeys == DccKeys::Uncompressed && !uploadCopies ? HostImportFor(context, descriptor.baseAddress, static_cast<std::size_t>(guestBytes)) : nullptr) {
         // The surface lives in host-imported memory: the detiler reads it in place, no guest bytes
         // are copied, and write tracking alone validates the image (a change re-runs this).
         originalValid = false;
         stampLayers(true);
+        if (static const bool verify = std::getenv("APS5_VERIFY_IMPORTS") != nullptr; verify) {
+            // Diagnostic: what the GPU reads through the import against what the CPU sees.
+            Buffer seen(context, static_cast<std::size_t>(guestBytes), VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+            {
+                CommandBatch check(context);
+                CopyBuffer(context, check.Handle(), import->buffer, descriptor.baseAddress - import->base, seen.Handle(), 0, guestBytes);
+                check.SubmitAndWait();
+            }
+            const auto* cpu = reinterpret_cast<const std::byte*>(descriptor.baseAddress);
+            const auto* gpu = seen.Bytes().data();
+            std::uint64_t pages = 0, differing = 0, gpuZero = 0, firstDifferent = ~0ull;
+            const bool cpuZero = std::all_of(cpu, cpu + guestBytes, [](std::byte value) { return value == std::byte{0}; });
+            std::fprintf(stderr, "[verify-import] surface 0x%llx %ux%u tile=%u element=%u version=%llu cpu all zero: %d\n", static_cast<unsigned long long>(descriptor.baseAddress), descriptor.width, descriptor.height, static_cast<unsigned>(descriptor.tileMode), static_cast<unsigned>(elementBytes), static_cast<unsigned long long>(version), cpuZero ? 1 : 0);
+            for (std::uint64_t offset = 0; offset < guestBytes; offset += 4096) {
+                const auto count = static_cast<std::size_t>(std::min<std::uint64_t>(4096, guestBytes - offset));
+                ++pages;
+                if (std::memcmp(cpu + offset, gpu + offset, count) == 0) continue;
+                ++differing;
+                if (firstDifferent == ~0ull) firstDifferent = offset;
+                if (std::all_of(gpu + offset, gpu + offset + count, [](std::byte value) { return value == std::byte{0}; })) ++gpuZero;
+            }
+            std::fprintf(stderr, "[verify-import] surface 0x%llx+0x%llx in import 0x%llx+0x%llx: %llu of %llu pages differ (%llu all zero on the GPU), first at +0x%llx\n", static_cast<unsigned long long>(descriptor.baseAddress), static_cast<unsigned long long>(guestBytes), static_cast<unsigned long long>(import->base), static_cast<unsigned long long>(import->bytes), static_cast<unsigned long long>(differing), static_cast<unsigned long long>(pages), static_cast<unsigned long long>(gpuZero), static_cast<unsigned long long>(firstDifferent == ~0ull ? 0 : firstDifferent));
+        }
         // A whole-surface upload of a block-unit image goes through the windows too when a unit
         // shadow holds part of the surface (the detile then reads the slabs; a new image has no
         // layout yet); a partial one always does.

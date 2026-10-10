@@ -1164,6 +1164,11 @@ void ShaderResources::buildComplete() {
                 writes.push_back(write);
             }
             context.Resolved(&DeviceFunctions::updateDescriptorSets, "vkUpdateDescriptorSets")(context.device, static_cast<std::uint32_t>(writes.size()), writes.data(), 0, nullptr);
+#ifdef __APPLE__
+            // Kept for PrepareDrawBindings, which writes its sets from these instead of copying.
+            setBuffers = std::move(buffers);
+            setImages = std::move(images);
+#endif
         }
         for (const auto& allocation : allocations) {
             if (allocation.adjustment == 0) continue;
@@ -2891,6 +2896,9 @@ std::optional<std::vector<ShaderResources::MovedBuffer>> ShaderResources::MovedR
 
 std::shared_ptr<ShaderResources::DrawBindings> ShaderResources::PrepareDrawBindings(Recorder& recorder, std::span<const MovedBuffer> moved) const {
     if (_set == VK_NULL_HANDLE || usesBda) return {};
+    // Debug aid: APS5_NO_DRAW_SNAPSHOTS=1 binds the build's own set (moved buffers excepted).
+    static const bool noSnapshots = std::getenv("APS5_NO_DRAW_SNAPSHOTS") != nullptr;
+    if (noSnapshots && moved.empty()) return {};
     const auto reads = guestMemory.InPlaceReads();
     auto result = std::make_shared<DrawBindings>();
     std::vector<std::size_t> selected;
@@ -2940,6 +2948,44 @@ std::shared_ptr<ShaderResources::DrawBindings> ShaderResources::PrepareDrawBindi
     result->cache = context.descriptorCache;
     result->allocation = result->cache->Allocate(_layout, sizes);
     Require(result->allocation.set != VK_NULL_HANDLE, "draw snapshot descriptor allocation failed");
+    const auto update = context.Resolved(&DeviceFunctions::updateDescriptorSets, "vkUpdateDescriptorSets");
+#ifdef __APPLE__
+    // MoltenVK 1.4.2 with Metal argument buffers: after an update of single array elements
+    // (dstArrayElement) on top of the whole set, draws bound to it sample nothing; the set being
+    // copied or written in full first makes no difference. One update of every binding, from what
+    // the build wrote with the snapshots in place, works.
+    {
+        auto buffers = setBuffers;
+        std::vector<VkWriteDescriptorSet> rewrites;
+        rewrites.reserve(bindings.size());
+        std::size_t nextBuffer = 0;
+        std::size_t nextImage = 0;
+        for (const auto& binding : bindings) {
+            VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+            write.dstSet = result->allocation.set;
+            write.dstBinding = binding.layout.binding;
+            write.descriptorCount = binding.layout.descriptorCount;
+            write.descriptorType = binding.layout.descriptorType;
+            if (binding.layout.descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER) {
+                Require(nextBuffer + binding.allocations.size() <= buffers.size(), "draw snapshot set has no record of its buffers");
+                for (std::size_t element = 0; element < binding.allocations.size(); ++element) {
+                    const auto found = std::find(selected.begin(), selected.end(), binding.allocations[element]);
+                    if (found == selected.end()) continue;
+                    const auto& snapshot = result->snapshots[static_cast<std::size_t>(found - selected.begin())];
+                    buffers[nextBuffer + element] = {snapshot.buffer->Handle(), 0, snapshot.buffer->Bytes().size()};
+                }
+                write.pBufferInfo = buffers.data() + nextBuffer;
+                nextBuffer += binding.allocations.size();
+            } else {
+                Require(nextImage + binding.imageAllocations.size() <= setImages.size(), "draw snapshot set has no record of its images");
+                write.pImageInfo = setImages.data() + nextImage;
+                nextImage += binding.imageAllocations.size();
+            }
+            if (write.descriptorCount != 0) rewrites.push_back(write);
+        }
+        update(context.device, static_cast<std::uint32_t>(rewrites.size()), rewrites.data(), 0, nullptr);
+    }
+#else
     std::vector<VkCopyDescriptorSet> copies;
     for (const auto& binding : bindings) {
         VkCopyDescriptorSet copy{VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET};
@@ -2950,7 +2996,6 @@ std::shared_ptr<ShaderResources::DrawBindings> ShaderResources::PrepareDrawBindi
         copy.descriptorCount = binding.layout.descriptorCount;
         copies.push_back(copy);
     }
-    const auto update = context.Resolved(&DeviceFunctions::updateDescriptorSets, "vkUpdateDescriptorSets");
     update(context.device, 0, nullptr, static_cast<std::uint32_t>(copies.size()), copies.data());
     std::vector<VkDescriptorBufferInfo> infos;
     infos.reserve(selected.size());
@@ -2971,6 +3016,7 @@ std::shared_ptr<ShaderResources::DrawBindings> ShaderResources::PrepareDrawBindi
         }
     }
     update(context.device, static_cast<std::uint32_t>(writes.size()), writes.data(), 0, nullptr);
+#endif
     recorder.Keep(result);
     return result;
 }
