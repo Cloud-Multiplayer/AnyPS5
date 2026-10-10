@@ -724,6 +724,21 @@ void ProfileOnce(unsigned seconds) {
     const auto total = std::min(profileCount.load(), ProfileCapacity);
     std::unordered_map<pthread_t, std::unordered_map<std::string, std::size_t>> byThread;
     std::unordered_map<pthread_t, std::size_t> threadTotals;
+    // APS5_LOADER_PROFILE_STACKS=1: the last sample of every thread with its whole caller chain, written
+    // before anything else. For a process that has stopped making progress this is the answer.
+    if (std::getenv("APS5_LOADER_PROFILE_STACKS") != nullptr) {
+        std::unordered_map<pthread_t, std::size_t> last;
+        for (std::size_t i = 0; i < total; ++i) last[profileSamples[i].thread] = i;
+        for (const auto& [thread, index] : last) {
+            std::string line = ProfileSymbol(profileSamples[index].pc);
+            for (const auto caller : profileSamples[index].callers) {
+                if (caller == 0) break;
+                line += " < " + ProfileSymbol(caller);
+            }
+            std::fprintf(stderr, "aps5-run thread %p: %s\n", static_cast<void*>(thread), line.c_str());
+        }
+        std::fflush(stderr);
+    }
     for (std::size_t i = 0; i < total; ++i) {
         // A sample inside a system library says little by itself; name the first caller outside them.
         const auto system = [](const std::string& symbol) { return symbol.rfind("libsystem_", 0) == 0 || symbol.rfind("libc++", 0) == 0 || symbol.rfind("libobjc", 0) == 0 || symbol.rfind("libdyld", 0) == 0; };

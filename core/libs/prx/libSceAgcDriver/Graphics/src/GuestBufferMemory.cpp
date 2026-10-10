@@ -221,6 +221,18 @@ const char* createHostPointerImport(const Context& context, HostImport& entry, V
     }
     const VkImportMemoryHostPointerInfoEXT import{VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT, nullptr, VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT, host};
     bool allocated = false;
+#ifdef __APPLE__
+    // Metal wraps the pages with the access they have at this moment. Pages the write watch holds
+    // read-only become a one-way import: the GPU reads them, and its writes never reach the host
+    // (measured with MoltenVK 1.4.2; pages without access fail the allocation). Protecting them again
+    // after the import is harmless, so the watch gives the range up only for the import itself.
+    struct Open {
+        void* host;
+        std::size_t bytes;
+        Open(void* host, std::size_t bytes) : host(host), bytes(bytes) { Aps5MacBeginHostWrite(host, bytes); }
+        ~Open() { Aps5MacEndHostWrite(host, bytes); }
+    } open{host, static_cast<std::size_t>(entry.bytes)};
+#endif
     return bindImport(context, entry, VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT, &import, pointer.memoryTypeBits, allocated, failure);
 }
 
