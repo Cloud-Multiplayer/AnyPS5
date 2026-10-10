@@ -1871,11 +1871,32 @@ void WriteChanged(std::uint64_t address, std::span<const std::byte> current, std
         const auto length = std::min(block, size - at);
         return std::memcmp(current.data() + at, original.data() + at, length) != 0;
     };
+#ifdef __APPLE__
+    // The store opens its whole range in the write watch at once (storeOwn), and pages it then leaves alone
+    // have to be treated as written by the guest. A write-back that changes nothing, or a small part, would
+    // mark a whole render target that way and make every later draw read it again. So the range is narrowed
+    // to the blocks that differ before it is opened.
+    std::size_t scanFirst = size;
+    std::size_t scanLast = 0;
+    for (std::size_t at = 0; at < size; at += block) {
+        if (!differs(at)) continue;
+        scanFirst = std::min(scanFirst, at);
+        scanLast = std::min(at + block, size);
+    }
+    if (scanFirst >= scanLast) return;
+    const auto storeAddress = address + scanFirst;
+    const auto storeSize = scanLast - scanFirst;
+#else
+    const std::size_t scanFirst = 0;
+    const std::size_t scanLast = size;
+    const auto storeAddress = address;
+    const auto storeSize = size;
+#endif
     // Stamped like a GPU write: a collect memoized for this packet would not see the page fault.
-    storeOwn(address, size, [&] {
+    storeOwn(storeAddress, storeSize, [&] {
         std::size_t firstChanged = size;
         std::size_t lastChanged = 0;
-        for (std::size_t at = 0; at < size; at += block) {
+        for (std::size_t at = scanFirst; at < scanLast; at += block) {
             if (!differs(at)) continue;
             const auto blockEnd = std::min(at + block, size);
             for (std::size_t run = at; run < blockEnd;) {

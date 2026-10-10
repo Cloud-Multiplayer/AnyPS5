@@ -916,9 +916,15 @@ std::shared_ptr<StorageTexture> refreshResidentTarget(const Context& context, co
     const auto lookupStart = std::chrono::steady_clock::now();
     const auto walkedBefore = profile ? GuestMemory::ThreadCollectedBytes() : 0;
     std::shared_ptr<StorageTexture> resident;
+    // APS5_PROFILE_DRAW: where a lookup of a millisecond or more spent it (the lookup itself by image
+    // outcome, then the two clears), reported every 500 slow lookups.
+    const auto outcomesBefore = profile ? ThreadLookupOutcomes() : LookupOutcomes{};
+    auto afterLookup = lookupStart, afterRegisterClear = lookupStart;
     try {
         resident = lookup();
+        afterLookup = afterRegisterClear = std::chrono::steady_clock::now();
         if (resident != nullptr) materializeRegisterClear(context, color, *resident);
+        afterRegisterClear = std::chrono::steady_clock::now();
     } catch (const std::exception& error) {
         static std::mutex reportMutex;
         static std::set<std::uint64_t> reported;
@@ -932,6 +938,24 @@ std::shared_ptr<StorageTexture> refreshResidentTarget(const Context& context, co
         if (lookupUs >= 1000.0) {
             ++outcome.slowLookups;
             outcome.slowLookupUs += lookupUs;
+            struct Slow { double lookupMs = 0, registerClearMs = 0, cmaskClearMs = 0; LookupOutcomes images{}; std::uint64_t count = 0; };
+            thread_local Slow slow;
+            const auto finished = std::chrono::steady_clock::now();
+            slow.lookupMs += std::chrono::duration<double, std::milli>(afterLookup - lookupStart).count();
+            slow.registerClearMs += std::chrono::duration<double, std::milli>(afterRegisterClear - afterLookup).count();
+            slow.cmaskClearMs += std::chrono::duration<double, std::milli>(finished - afterRegisterClear).count();
+            const auto& now = ThreadLookupOutcomes();
+            for (std::size_t kind = 0; kind < LookupOutcomes::Count; ++kind) {
+                slow.images.counts[kind] += now.counts[kind] - outcomesBefore.counts[kind];
+                slow.images.ms[kind] += now.ms[kind] - outcomesBefore.ms[kind];
+            }
+            if (++slow.count % 500 == 0) {
+                std::fprintf(stderr, "[slow-target] 500 lookups: lookup %.0f ms, register clear %.0f ms, cmask clear %.0f ms; inside the lookup:", slow.lookupMs, slow.registerClearMs, slow.cmaskClearMs);
+                for (std::size_t kind = 0; kind < LookupOutcomes::Count; ++kind)
+                    if (slow.images.counts[kind] != 0) std::fprintf(stderr, " %s %llu/%.0f ms", LookupOutcomes::Name(static_cast<LookupOutcomes::Kind>(kind)), static_cast<unsigned long long>(slow.images.counts[kind]), slow.images.ms[kind]);
+                std::fprintf(stderr, "\n");
+                slow = Slow{};
+            }
         }
         outcome.lookupUs += lookupUs;
         outcome.pagesWalked += (GuestMemory::ThreadCollectedBytes() - walkedBefore) / 4096;

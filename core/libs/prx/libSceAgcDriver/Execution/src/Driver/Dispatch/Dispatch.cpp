@@ -1,3 +1,6 @@
+#include <cstdio>
+#include <mutex>
+#include <map>
 #include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PerformanceTimer.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
@@ -50,6 +53,25 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
         countIndirect(IndirectFillKernel, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - readStart).count());
         packet = resolved;
         indirectArguments = 0;
+    }
+    // APS5_TRACE_DISPATCH_KERNELS=1: each distinct compute kernel once, with how often it has run, so a
+    // title's copy and fill kernels can be told from the ones the fast paths already know.
+    static const bool traceKernels = std::getenv("APS5_TRACE_DISPATCH_KERNELS") != nullptr;
+    if (traceKernels) {
+        static std::mutex kernelsMutex;
+        static std::map<std::uint64_t, std::uint64_t> kernels;
+        const auto words = std::span(snapshot.code).subspan(codeOffset);
+        std::uint64_t hash = 1469598103934665603ull;
+        for (std::size_t i = 0; i < words.size() && i < 64; ++i) hash = (hash ^ words[i]) * 1099511628211ull;
+        const std::lock_guard kernelsLock(kernelsMutex);
+        const auto runs = ++kernels[hash];
+        if (runs == 1 || runs == 1000) {
+            std::fprintf(stderr, "[kernel] %016llx run %llu: %zu words, threads %ux%ux%u, user data %zu:", static_cast<unsigned long long>(hash), static_cast<unsigned long long>(runs), words.size(), compute.numThreads[0], compute.numThreads[1], compute.numThreads[2], userData.size());
+            for (std::size_t i = 0; i < userData.size() && i < 10; ++i) std::fprintf(stderr, " %08x", userData[i]);
+            std::fprintf(stderr, " | code:");
+            for (std::size_t i = 0; i < words.size() && i < 28; ++i) std::fprintf(stderr, " %08x", words[i]);
+            std::fprintf(stderr, "\n");
+        }
     }
     if (fillBuffer(queue, submission.queue, packet, std::span(snapshot.code).subspan(codeOffset), userData, compute, localDevice)) {
         pendingDispatchPhases().outcome = DispatchOutcome::FillHle;
