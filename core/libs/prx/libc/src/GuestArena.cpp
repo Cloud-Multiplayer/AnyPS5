@@ -1,17 +1,24 @@
 #include "prx/libc/include/GuestArena.hpp"
+#include "prx/libc/include/GuestWriteWatch.hpp"
 #include "prx/libc/include/WindowsMappings.hpp"
 #include <algorithm>
-#include <cerrno>
 #include <atomic>
 #include <cstdint>
+#ifndef _WIN32
+#include <cerrno>
+#include <fstream>
+#include <sstream>
+#include <string>
+#include <sys/mman.h>
+#endif
+#if defined(__APPLE__)
+#include <mach/mach.h>
+#include <mach/mach_vm.h>
+#endif
 #include <cstdio>
-#include <cstdlib>
-#include <cstring>
 #include <iterator>
-#include <limits>
 #include <map>
 #include <mutex>
-#include <set>
 #include <stdexcept>
 #include <system_error>
 #include <utility>
@@ -29,67 +36,18 @@ std::atomic<std::uint64_t> commitGeneration{1};
 std::atomic<void (*)(std::uintptr_t, std::size_t, std::uint64_t)> privateMappingObserver{nullptr};
 #endif
 
-constexpr std::uintptr_t DefaultArenaStart = 0x0000000200000000ull;
-// Upstream #652 reserves through the application map area end (1008 GiB).
-// The size is that end minus the 8 GiB base. APS5_GUEST_ARENA_* can shrink
-// and shift the window: the qualified iPad profile is base 0x7400000000,
-// size 4 GiB, chunk 256 MiB, lazy. iOS extended virtual addressing is about
-// 512 GiB and cannot hold the full span. Fixed mappings outside the
-// configured window fail. Windows startup stacks stay below 0x200000000
-// (the PE clears HIGH_ENTROPY_VA), which is also below a shifted iPad base.
-constexpr std::uintptr_t ApplicationAreaEnd = 0x000000FC00000000ull;
-constexpr std::size_t DefaultArenaSize = static_cast<std::size_t>(ApplicationAreaEnd - DefaultArenaStart);
-constexpr std::size_t DefaultChunk = 0x0000000010000000ull;
-constexpr std::uintptr_t SystemReservedStart = 0x00000007FFFFC000ull;
-constexpr std::uintptr_t SystemReservedEnd = 0x0000001000000000ull;
+#ifdef ANYPS5_ENABLE_ASAN
+constexpr std::uintptr_t GuestArenaOffset = 0x0000100000000000ull;
+#else
+constexpr std::uintptr_t GuestArenaOffset = 0;
+#endif
+constexpr std::uintptr_t ArenaStart = 0x0000000200000000ull + GuestArenaOffset;
+constexpr std::uintptr_t SystemReservedStart = 0x00000007FFFFC000ull + GuestArenaOffset;
+constexpr std::uintptr_t SystemReservedEnd = 0x0000001000000000ull + GuestArenaOffset;
+constexpr std::uintptr_t ApplicationAreaEnd = 0x000000FC00000000ull + GuestArenaOffset;
 
 std::uintptr_t alignUp(std::uintptr_t value, std::size_t alignment) {
-    if (value > std::numeric_limits<std::uintptr_t>::max() - (alignment - 1))
-        throw std::overflow_error("guest arena alignment overflows");
     return (value + alignment - 1) & ~(static_cast<std::uintptr_t>(alignment) - 1);
-}
-
-std::uint64_t parseUnsigned(const char* text, const char* what) {
-    if (!text || !*text || *text == '-' || *text == '+' || std::strchr(" \t\r\n", *text)) throw std::invalid_argument(what);
-    errno = 0;
-    char* end = nullptr;
-    const unsigned long long value = std::strtoull(text, &end, 0);
-    if (end == text || *end || errno == ERANGE) throw std::invalid_argument(what);
-    return static_cast<std::uint64_t>(value);
-}
-
-struct ArenaLimits {
-    std::uintptr_t base;
-    std::size_t size;
-    std::size_t chunk;
-    bool lazy;
-};
-
-// APS5_GUEST_ARENA_BASE / _SIZE / _CHUNK override the default window.
-// APS5_GUEST_ARENA_LAZY=1 reserves host VA in chunks on first use instead of
-// the whole span at startup.
-ArenaLimits ReadArenaLimits() {
-    ArenaLimits limits{DefaultArenaStart, DefaultArenaSize, DefaultChunk, false};
-    if (const char* base = std::getenv("APS5_GUEST_ARENA_BASE")) {
-        const auto value = parseUnsigned(base, "invalid APS5_GUEST_ARENA_BASE");
-        if (value == 0) throw std::invalid_argument("invalid APS5_GUEST_ARENA_BASE");
-        limits.base = static_cast<std::uintptr_t>(value);
-    }
-    if (const char* size = std::getenv("APS5_GUEST_ARENA_SIZE")) {
-        const auto value = parseUnsigned(size, "invalid APS5_GUEST_ARENA_SIZE");
-        if (value == 0) throw std::invalid_argument("invalid APS5_GUEST_ARENA_SIZE");
-        limits.size = static_cast<std::size_t>(value);
-    }
-    if (const char* chunk = std::getenv("APS5_GUEST_ARENA_CHUNK")) {
-        const auto value = parseUnsigned(chunk, "invalid APS5_GUEST_ARENA_CHUNK");
-        if (value < 0x10000 || (value & (value - 1)) != 0) throw std::invalid_argument("APS5_GUEST_ARENA_CHUNK must be a power of two and at least 64 KiB");
-        limits.chunk = static_cast<std::size_t>(value);
-    }
-    if (const char* lazy = std::getenv("APS5_GUEST_ARENA_LAZY")) limits.lazy = std::strcmp(lazy, "1") == 0;
-    if ((limits.base & (limits.chunk - 1)) != 0 || (limits.size & (limits.chunk - 1)) != 0)
-        throw std::invalid_argument("guest arena base and size must be multiples of the chunk");
-    if (limits.size > std::numeric_limits<std::uintptr_t>::max() - limits.base) throw std::invalid_argument("guest arena range overflows");
-    return limits;
 }
 
 class Arena {
@@ -114,7 +72,6 @@ public:
 
     void* AllocateAtOrAbove(std::uintptr_t hint, std::size_t bytes, std::size_t alignment) {
         if (_base == 0) throw std::runtime_error("guest address space arena is unavailable");
-        if (bytes == 0) throw std::invalid_argument("zero-sized guest arena allocation");
         if (alignment == 0 || (alignment & (alignment - 1)) != 0) throw std::invalid_argument("invalid guest arena alignment");
         std::lock_guard lock(_lock);
         if (hint >= _end) throw std::runtime_error("mapping address hint is above the guest address space arena");
@@ -127,19 +84,42 @@ public:
             candidate = std::max(candidate, alignUp(end, alignment));
         }
         if (candidate > _end || bytes > _end - candidate) throw std::runtime_error("guest address space arena exhausted");
-        const auto inserted = _used.emplace(candidate, candidate + bytes);
-        if (!inserted.second) throw std::runtime_error("guest arena allocation overlaps an existing range");
-        try {
-            ensureReservedLocked(candidate, bytes);
-        } catch (...) {
-            _used.erase(inserted.first);
-            throw;
-        }
+        _used.emplace(candidate, candidate + bytes);
         return reinterpret_cast<void*>(candidate);
     }
 
+    std::uintptr_t HighestFree(std::size_t bytes, std::size_t alignment) {
+        if (_base == 0) throw std::runtime_error("guest address space arena is unavailable");
+        if (bytes == 0 || alignment == 0 || (alignment & (alignment - 1)) != 0) throw std::invalid_argument("invalid guest arena window");
+        std::lock_guard lock(_lock);
+        auto limit = _end;
+        while (limit >= _base && bytes <= limit - _base) {
+            const auto candidate = (limit - bytes) & ~(alignment - 1);
+            if (candidate < _base) break;
+            const auto next = _used.lower_bound(candidate + bytes);
+            if (next == _used.begin() || std::prev(next)->second <= candidate) return candidate;
+            limit = std::prev(next)->first;
+        }
+        return 0;
+    }
+
+    bool MarkUsedForCommit(const void* pointer, std::size_t bytes) {
+        std::lock_guard lock(_lock);
+        const auto start = reinterpret_cast<std::uintptr_t>(pointer);
+        const auto end = start + bytes;
+        const auto exact = _used.find(start);
+        if (exact != _used.end() && exact->second >= end) return false;
+        const auto next = _used.lower_bound(start);
+        if ((next != _used.end() && next->first < end) || (next != _used.begin() && std::prev(next)->second > start)) {
+            char message[160];
+            std::snprintf(message, sizeof(message), "guest arena commit 0x%llx+0x%zx overlaps a used range", static_cast<unsigned long long>(start), bytes);
+            throw std::runtime_error(message);
+        }
+        _used.emplace(start, end);
+        return true;
+    }
+
     void MarkUsed(const void* pointer, std::size_t bytes) {
-        if (bytes == 0 || !Contains(pointer, bytes)) throw std::invalid_argument("fixed guest mapping outside the arena");
         std::lock_guard lock(_lock);
         const auto start = reinterpret_cast<std::uintptr_t>(pointer);
         const auto next = _used.lower_bound(start);
@@ -148,17 +128,10 @@ public:
             std::snprintf(message, sizeof(message), "fixed guest mapping 0x%llx+0x%zx overlaps %s", static_cast<unsigned long long>(start), bytes, OverlapsHostRegion(start, bytes) ? "a host region in the guest arena" : "a guest arena range");
             throw std::runtime_error(message);
         }
-        const auto inserted = _used.emplace(start, start + bytes);
-        try {
-            ensureReservedLocked(start, bytes);
-        } catch (...) {
-            _used.erase(inserted.first);
-            throw;
-        }
+        _used.emplace(start, start + bytes);
     }
 
     void Release(const void* pointer, std::size_t bytes) {
-        if (bytes == 0 || !Contains(pointer, bytes)) throw std::invalid_argument("release outside the guest arena");
         std::lock_guard lock(_lock);
         const auto start = reinterpret_cast<std::uintptr_t>(pointer);
         const auto end = start + bytes;
@@ -180,58 +153,11 @@ public:
         }
     }
 
-    void ensureReservedLocked(std::uintptr_t address, std::size_t bytes) {
-#ifdef _WIN32
-        if (!_lazy || bytes == 0) return;
-        if (!Contains(reinterpret_cast<void*>(address), bytes)) throw std::invalid_argument("lazy guest reservation outside the arena");
-        auto cursor = address & ~(_chunk - 1);
-        const auto last = address + bytes;
-        std::vector<std::uintptr_t> acquired;
-        acquired.reserve((last - cursor - 1) / _chunk + 1);
-        try {
-            for (; cursor < last; cursor += _chunk) {
-                if (_reserved.count(cursor) != 0) continue;
-                const auto size = std::min(_chunk, static_cast<std::size_t>(_end - cursor));
-                // Allocate the tracking node before changing the host map.
-                const auto inserted = _reserved.insert(cursor);
-                void* reserved;
-                try {
-                    reserved = WindowsMappings::Get().Reserve(reinterpret_cast<void*>(cursor), size);
-                } catch (...) {
-                    _reserved.erase(inserted.first);
-                    throw;
-                }
-                if (reserved != reinterpret_cast<void*>(cursor)) {
-                    const auto error = GetLastError();
-                    _reserved.erase(inserted.first);
-                    if (reserved) VirtualFree(reserved, 0, MEM_RELEASE);
-                    char message[160];
-                    std::snprintf(message, sizeof(message), "reserve fixed guest arena chunk 0x%llx+0x%llx",
-                                  static_cast<unsigned long long>(cursor), static_cast<unsigned long long>(size));
-                    throw std::system_error(static_cast<int>(error), std::system_category(), message);
-                }
-                acquired.push_back(cursor);
-            }
-        } catch (...) {
-            for (auto it = acquired.rbegin(); it != acquired.rend(); ++it) {
-                if (VirtualFree(reinterpret_cast<void*>(*it), 0, MEM_RELEASE)) _reserved.erase(*it);
-                else std::fprintf(stderr, "guest arena rollback retained placeholder 0x%llx error=%lu\n",
-                                  static_cast<unsigned long long>(*it), static_cast<unsigned long>(GetLastError()));
-            }
-            throw;
-        }
-#else
-        (void)address;
-        (void)bytes;
-#endif
-    }
-
 private:
     Arena() {
-#ifdef _WIN32
-        const ArenaLimits limits = ReadArenaLimits();
-        _lazy = limits.lazy;
-        _chunk = limits.chunk;
+#if defined(__linux__) || defined(__APPLE__)
+        SeedLinuxUsedRanges();
+#elif defined(_WIN32)
         _writeWatched = std::getenv("APS5_NO_WRITE_WATCH") == nullptr;
         SYSTEM_INFO system{};
         GetSystemInfo(&system);
@@ -254,21 +180,95 @@ private:
             if (last < regionEnd) _holes.emplace_back(last, regionEnd);
             cursor = regionEnd;
         }
-        const auto holeStart = std::max(SystemReservedStart, arenaStart);
-        const auto holeEnd = std::min(SystemReservedEnd, end);
-        if (holeStart < holeEnd) _holes.emplace_back(holeStart, holeEnd);
-        std::sort(_holes.begin(), _holes.end());
-        std::vector<std::pair<std::uintptr_t, std::uintptr_t>> merged;
-        for (const auto& hole : _holes) {
-            if (!merged.empty() && hole.first <= merged.back().second) merged.back().second = std::max(merged.back().second, hole.second);
-            else merged.push_back(hole);
-        }
-        _holes = std::move(merged);
-        for (const auto& [usedStart, usedEnd] : _holes) _used.emplace(usedStart, usedEnd);
-        _base = arenaStart;
+        _hostRegions = _holes;
+        _holes.emplace_back(SystemReservedStart, SystemReservedEnd);
+        for (const auto& [holeStart, holeEnd] : _holes) _used.emplace(holeStart, holeEnd);
+        _base = ArenaStart;
         _end = end;
 #endif
     }
+
+#if defined(__linux__) || defined(__APPLE__)
+    void SeedLinuxUsedRanges() {
+#if defined(__APPLE__)
+        // The address space as the kernel reports it; what is free in the guest range is reserved below.
+        for (mach_vm_address_t address = ArenaStart; address < ApplicationAreaEnd;) {
+            mach_vm_size_t size = 0;
+            vm_region_basic_info_data_64_t info{};
+            mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
+            mach_port_t object = MACH_PORT_NULL;
+            if (mach_vm_region(mach_task_self(), &address, &size, VM_REGION_BASIC_INFO_64, reinterpret_cast<vm_region_info_t>(&info), &count, &object) != KERN_SUCCESS) break;
+            if (address >= ApplicationAreaEnd) break;
+            const auto first = std::max<std::uintptr_t>(address, ArenaStart);
+            const auto last = std::min<std::uintptr_t>(address + size, ApplicationAreaEnd);
+            _used.emplace(first, last);
+            _hostRegions.emplace_back(first, last);
+            address += size;
+        }
+        if (const auto reserved = _used.find(SystemReservedStart); reserved == _used.end()) _used.emplace(SystemReservedStart, SystemReservedEnd);
+        _hostRegions.emplace_back(SystemReservedStart, SystemReservedEnd);
+        ReserveFreeRanges();
+        _base = ArenaStart;
+        _end = ApplicationAreaEnd;
+        return;
+#endif
+        std::ifstream maps("/proc/self/maps");
+        if (!maps.is_open()) throw std::runtime_error("guest arena: cannot open /proc/self/maps");
+        std::string line;
+        while (std::getline(maps, line)) {
+            std::istringstream fields(line);
+            std::uintptr_t begin = 0, end = 0;
+            char dash = 0;
+            if (!(fields >> std::hex >> begin >> dash >> end) || dash != '-' || end <= begin) throw std::runtime_error("guest arena: malformed /proc/self/maps line: " + line);
+            if (end <= ArenaStart || begin >= ApplicationAreaEnd) continue;
+            const auto first = std::max(begin, ArenaStart);
+            const auto last = std::min(end, ApplicationAreaEnd);
+            _used.emplace(first, last);
+            _hostRegions.emplace_back(first, last);
+        }
+        _used.emplace(SystemReservedStart, SystemReservedEnd);
+        _hostRegions.emplace_back(SystemReservedStart, SystemReservedEnd);
+        ReserveFreeRanges();
+        _base = ArenaStart;
+        _end = ApplicationAreaEnd;
+    }
+
+    static void TryReserve(std::vector<std::pair<std::uintptr_t, std::uintptr_t>>& occupied, std::uintptr_t from, std::uintptr_t to) {
+        constexpr std::uintptr_t kChunk = 1ULL << 30;
+        for (std::uintptr_t cursor = from; cursor < to; cursor += kChunk) {
+            const auto end = std::min(cursor + kChunk, to);
+            void* const wanted = reinterpret_cast<void*>(cursor);
+            void* const placed = mmap(wanted, end - cursor, PROT_NONE,
+                MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0);
+            if (placed == wanted) continue;
+            const int failed = placed == MAP_FAILED ? errno : EINVAL;
+            if (placed != MAP_FAILED) munmap(placed, end - cursor);
+            if (failed != EEXIST) {
+                char message[128];
+                std::snprintf(message, sizeof(message), "guest arena: cannot reserve 0x%llx+0x%llx",
+                    static_cast<unsigned long long>(cursor), static_cast<unsigned long long>(end - cursor));
+                throw std::system_error(failed, std::system_category(), message);
+            }
+            occupied.emplace_back(cursor, end);
+        }
+    }
+
+    void ReserveFreeRanges() {
+        std::vector<std::pair<std::uintptr_t, std::uintptr_t>> occupied;
+        std::uintptr_t cursor = ArenaStart;
+        for (const auto& [usedStart, usedEnd] : _used) {
+            if (usedStart > ApplicationAreaEnd) break;
+            if (usedStart > cursor) TryReserve(occupied, cursor, std::min(usedStart, ApplicationAreaEnd));
+            if (usedEnd > cursor) cursor = usedEnd;
+            if (cursor >= ApplicationAreaEnd) break;
+        }
+        if (cursor < ApplicationAreaEnd) TryReserve(occupied, cursor, ApplicationAreaEnd);
+        for (const auto& [from, to] : occupied) {
+            _used.emplace(from, to);
+            _hostRegions.emplace_back(from, to);
+        }
+    }
+#endif
 
     std::mutex _lock;
     std::map<std::uintptr_t, std::uintptr_t> _used;
@@ -276,26 +276,17 @@ private:
     std::vector<std::pair<std::uintptr_t, std::uintptr_t>> _hostRegions;
     std::uintptr_t _base = 0;
     std::uintptr_t _end = 0;
-    std::size_t _chunk = DefaultChunk;
-    bool _lazy = false;
     bool _writeWatched = false;
-    std::set<std::uintptr_t> _reserved;
 
 public:
     std::uintptr_t Base() const { return _base; }
     std::size_t Size() const { return _end - _base; }
     bool WriteWatched() const { return _writeWatched; }
     bool OverlapsHostRegion(std::uintptr_t start, std::size_t bytes) const {
-        if (bytes > std::numeric_limits<std::uintptr_t>::max() - start) throw std::invalid_argument("host overlap range overflows");
         for (const auto& [regionStart, regionEnd] : _hostRegions) {
             if (regionStart < start + bytes && start < regionEnd) return true;
         }
         return false;
-    }
-
-    void EnsureReserved(std::uintptr_t address, std::size_t bytes) {
-        std::lock_guard lock(_lock);
-        ensureReservedLocked(address, bytes);
     }
 };
 
@@ -319,6 +310,10 @@ void* GuestArenaAllocateAtOrAbove_nid_postfix(std::uintptr_t hint, std::size_t b
     return Arena::Get().AllocateAtOrAbove(hint, bytes, alignment);
 }
 
+std::uintptr_t GuestArenaHighestFree_nid_no_patch(std::size_t bytes, std::size_t alignment) {
+    return Arena::Get().HighestFree(bytes, alignment);
+}
+
 void GuestArenaMarkUsed_nid_postfix(const void* pointer, std::size_t bytes) {
     Arena::Get().MarkUsed(pointer, bytes);
 }
@@ -330,6 +325,16 @@ void GuestArenaRelease_nid_postfix(const void* pointer, std::size_t bytes) {
 void GuestArenaRange_nid_postfix(std::uintptr_t* base, std::size_t* bytes) {
     *base = Arena::Get().Base();
     *bytes = Arena::Get().Size();
+}
+
+namespace {
+
+std::invalid_argument OutsideArena(const char* operation, const void* pointer, std::size_t bytes) {
+    char message[128];
+    std::snprintf(message, sizeof(message), "%s 0x%llx+0x%zx outside the guest arena", operation, static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(pointer)), bytes);
+    return std::invalid_argument(message);
+}
+
 }
 
 #ifdef _WIN32
@@ -363,16 +368,6 @@ bool GuestArenaHostRegionOverlaps_nid_postfix(std::uintptr_t address, std::size_
     return Arena::Get().OverlapsHostRegion(address, bytes);
 }
 
-namespace {
-
-std::invalid_argument OutsideArena(const char* operation, const void* pointer, std::size_t bytes) {
-    char message[128];
-    std::snprintf(message, sizeof(message), "%s 0x%llx+0x%zx outside the guest arena", operation, static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(pointer)), bytes);
-    return std::invalid_argument(message);
-}
-
-}
-
 std::uint64_t GuestArenaCommitGeneration_nid_postfix() {
     return commitGeneration.load(std::memory_order_acquire);
 }
@@ -383,7 +378,6 @@ void GuestArenaSetPrivateMappingObserver_nid_postfix(void (*callback)(std::uintp
 
 void GuestArenaCommit_nid_postfix(void* pointer, std::size_t bytes, std::uint32_t protection, std::size_t granule) {
     if (!Arena::Get().Contains(pointer, bytes)) throw OutsideArena("commit", pointer, bytes);
-    Arena::Get().EnsureReserved(reinterpret_cast<std::uintptr_t>(pointer), bytes);
     const auto generation = commitGeneration.fetch_add(1, std::memory_order_acq_rel) + 1;
     const auto created = WindowsMappings::Get().Commit(pointer, bytes, protection, granule, Arena::Get().WriteWatched());
     if (const auto callback = privateMappingObserver.load(std::memory_order_acquire)) {
@@ -398,7 +392,6 @@ void GuestArenaReset_nid_postfix(void* pointer, std::size_t bytes) {
 
 void GuestArenaMap_nid_postfix(void* pointer, std::size_t bytes, void* section, std::uint64_t offset, std::uint32_t protection) {
     if (!Arena::Get().Contains(pointer, bytes)) throw OutsideArena("shared mapping", pointer, bytes);
-    Arena::Get().EnsureReserved(reinterpret_cast<std::uintptr_t>(pointer), bytes);
     WindowsMappings::Get().Map(pointer, bytes, section, offset, protection);
 }
 
@@ -411,6 +404,52 @@ void GuestArenaUnmapAlias_nid_postfix(void* alias) {
 }
 #endif
 
+#if defined(__linux__) || defined(__APPLE__)
+namespace {
+int PosixProtection(std::uint32_t windowsProtection) {
+    switch (windowsProtection) {
+    case 0x01: return PROT_NONE;
+    case 0x02: return PROT_READ;
+    case 0x04: return PROT_READ | PROT_WRITE;
+    case 0x08: return PROT_READ | PROT_WRITE;
+    case 0x10: return PROT_EXEC;
+    case 0x20: return PROT_READ | PROT_EXEC;
+    case 0x40: return PROT_READ | PROT_WRITE | PROT_EXEC;
+    default: throw std::runtime_error("guest arena: unmapped protection value");
+    }
+}
+
+void* PlaceAt(void* pointer, std::size_t bytes, std::uint32_t protection) {
+    return mmap(pointer, bytes, PosixProtection(protection), MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+}
+}
+#endif
+
+#if defined(__linux__) || defined(__APPLE__)
+void GuestArenaSetProtection_nid_postfix(std::uintptr_t address, std::size_t bytes, std::uint32_t protection) {
+    if (!Arena::Get().Contains(reinterpret_cast<void*>(address), bytes)) throw OutsideArena("set protection", reinterpret_cast<void*>(address), bytes);
+    if (mprotect(reinterpret_cast<void*>(address), bytes, PosixProtection(protection)) != 0)
+        throw std::system_error(errno, std::generic_category(), "guest arena protection failed");
+}
+
+void GuestArenaCommit_nid_postfix(void* pointer, std::size_t bytes, std::uint32_t protection, std::size_t granule) {
+    (void)granule;
+    if (!Arena::Get().Contains(pointer, bytes)) throw OutsideArena("commit", pointer, bytes);
+    const bool marked = Arena::Get().MarkUsedForCommit(pointer, bytes);
+    try {
+        if (PlaceAt(pointer, bytes, protection) == MAP_FAILED) throw std::system_error(errno, std::generic_category(), "guest arena commit failed");
+    } catch (...) {
+        if (marked) Arena::Get().Release(pointer, bytes);
+        throw;
+    }
+}
+
+void GuestArenaReset_nid_postfix(void* pointer, std::size_t bytes) {
+    if (!Arena::Get().Contains(pointer, bytes)) throw OutsideArena("reset", pointer, bytes);
+    if (PlaceAt(pointer, bytes, 0x01) == MAP_FAILED) throw std::system_error(errno, std::generic_category(), "guest arena reset failed");
+}
+#endif
+
 bool GuestArenaWriteWatched_nid_postfix() {
     return Arena::Get().WriteWatched();
 }
@@ -418,12 +457,8 @@ bool GuestArenaWriteWatched_nid_postfix() {
 bool GuestArenaBeginHostWrite_nid_postfix(void* pointer, std::size_t bytes) {
 #ifdef _WIN32
     return WindowsMappings::Get().BeginHostWrite(reinterpret_cast<std::uintptr_t>(pointer), bytes);
-#elif defined(__APPLE__)
-    Aps5MacBeginHostWrite(pointer, bytes);
-    return true;
 #else
-    (void)pointer;
-    (void)bytes;
+    GuestWriteWatch::GuestWriteWatchBeginHostWrite_nid_postfix(pointer, bytes);
     return true;
 #endif
 }
@@ -431,11 +466,8 @@ bool GuestArenaBeginHostWrite_nid_postfix(void* pointer, std::size_t bytes) {
 void GuestArenaEndHostWrite_nid_postfix(void* pointer, std::size_t bytes) {
 #ifdef _WIN32
     WindowsMappings::Get().EndHostWrite(reinterpret_cast<std::uintptr_t>(pointer), bytes);
-#elif defined(__APPLE__)
-    Aps5MacEndHostWrite(pointer, bytes);
 #else
-    (void)pointer;
-    (void)bytes;
+    GuestWriteWatch::GuestWriteWatchEndHostWrite_nid_postfix(pointer, bytes);
 #endif
 }
 
@@ -443,11 +475,21 @@ void GuestArenaEndHostWrite_nid_postfix(void* pointer, std::size_t bytes) {
 namespace {
 
 std::atomic<SharedBackingResolver> sharedBackingResolver{nullptr};
+std::atomic<SharedBackingWriter> sharedBackingWriter{nullptr};
 
 }
 
 void GuestArenaSetSharedBacking_nid_postfix(SharedBackingResolver resolver) {
     sharedBackingResolver.store(resolver, std::memory_order_release);
+}
+
+void GuestArenaSetSharedBackingWriter_nid_no_patch(SharedBackingWriter writer) {
+    sharedBackingWriter.store(writer, std::memory_order_release);
+}
+
+bool GuestArenaWriteSharedBacking_nid_no_patch(std::uintptr_t address, const void* source, std::size_t bytes) {
+    const auto writer = sharedBackingWriter.load(std::memory_order_acquire);
+    return writer != nullptr && writer(address, source, bytes);
 }
 
 bool GuestArenaSharedBacking_nid_postfix(std::uintptr_t address, std::size_t bytes, int* file, std::uint64_t* offset) {

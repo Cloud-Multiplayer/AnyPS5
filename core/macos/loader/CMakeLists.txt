@@ -11,6 +11,7 @@ add_executable(aps5-run
         ${CMAKE_SOURCE_DIR}/core/libs/nid/src/ExportExclusions.cpp
         ${CMAKE_SOURCE_DIR}/core/libs/nid/src/ElfNidPatcher.cpp
         ${CMAKE_SOURCE_DIR}/core/libs/nid/src/PeNidPatcher.cpp
+        ${CMAKE_SOURCE_DIR}/core/libs/nid/src/MachONidPatcher.cpp
         ${CMAKE_SOURCE_DIR}/core/relinker/codegen/src/x86/X64InstructionDecoder.cpp
         ${CMAKE_SOURCE_DIR}/core/relinker/codegen/src/x86/DecodedInstruction.cpp
 )

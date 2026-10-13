@@ -282,6 +282,29 @@ std::uint8_t* FsThunkFor(std::uintptr_t site) {
     return code;
 }
 
+// Last words before the default action ends the process: where it faulted and the guest frames above it.
+void ReportFatalFault(int signal, const siginfo_t* info, std::uintptr_t rip, std::uintptr_t rsp, std::uintptr_t rbp) {
+    char text[256];
+    const auto describe = [&](const char* label, std::uintptr_t address) {
+        const auto* module = GuestCodeAt(address);
+        Dl_info host{};
+        int length = 0;
+        if (module != nullptr) length = std::snprintf(text, sizeof(text), "aps5-run:   %s 0x%zx %s+0x%zx\n", label, static_cast<std::size_t>(address), module->path.filename().c_str(), static_cast<std::size_t>(address - reinterpret_cast<std::uintptr_t>(module->base)));
+        else if (dladdr(reinterpret_cast<void*>(address), &host) != 0 && host.dli_fname != nullptr) length = std::snprintf(text, sizeof(text), "aps5-run:   %s 0x%zx %s %s+0x%zx\n", label, static_cast<std::size_t>(address), std::strrchr(host.dli_fname, '/') != nullptr ? std::strrchr(host.dli_fname, '/') + 1 : host.dli_fname, host.dli_sname != nullptr ? host.dli_sname : "?", static_cast<std::size_t>(address - reinterpret_cast<std::uintptr_t>(host.dli_saddr != nullptr ? host.dli_saddr : host.dli_fbase)));
+        else length = std::snprintf(text, sizeof(text), "aps5-run:   %s 0x%zx\n", label, static_cast<std::size_t>(address));
+        write(STDERR_FILENO, text, static_cast<std::size_t>(length));
+    };
+    const int length = std::snprintf(text, sizeof(text), "aps5-run: fatal signal %d, fault address %p, rsp 0x%zx\n", signal, info->si_addr, static_cast<std::size_t>(rsp));
+    write(STDERR_FILENO, text, static_cast<std::size_t>(length));
+    describe("at", rip);
+    for (int depth = 0; depth < 24 && rbp > rsp && rbp - rsp < (64u << 20u) && (rbp & 7u) == 0; ++depth) {
+        const auto* frame = reinterpret_cast<const std::uintptr_t*>(rbp);
+        describe("from", frame[1]);
+        if (frame[0] <= rbp) break;
+        rbp = frame[0];
+    }
+}
+
 void GuestFault(int signal, siginfo_t* info, void* context) {
     auto& state = static_cast<ucontext_t*>(context)->uc_mcontext->__ss;
     if (GuestCodeAt(state.__rip) != nullptr)
@@ -291,6 +314,7 @@ void GuestFault(int signal, siginfo_t* info, void* context) {
         }
     const auto& previous = signal == SIGBUS ? previousBus : previousSegv;
     if ((previous.sa_flags & SA_SIGINFO) != 0 && previous.sa_sigaction != nullptr) return previous.sa_sigaction(signal, info, context);
+    ReportFatalFault(signal, info, state.__rip, state.__rsp, state.__rbp);
     ::signal(signal, SIG_DFL);
 }
 

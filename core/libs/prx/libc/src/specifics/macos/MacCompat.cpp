@@ -155,3 +155,15 @@ const char* Aps5MacProcSelfMaps(void) {
 }
 
 #endif
+
+#include <poll.h>
+// The signal mask argument is not applied: the callers pass none.
+int Aps5MacPpoll(struct pollfd* entries, unsigned int count, const struct timespec* timeout, const void* mask) {
+    static_cast<void>(mask);
+    int milliseconds = -1;
+    if (timeout != nullptr) {
+        const long long total = static_cast<long long>(timeout->tv_sec) * 1000 + (timeout->tv_nsec + 999999) / 1000000;
+        milliseconds = total > 0x7fffffff ? 0x7fffffff : static_cast<int>(total);
+    }
+    return ::poll(entries, count, milliseconds);
+}

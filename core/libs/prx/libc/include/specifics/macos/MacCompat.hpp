@@ -34,6 +34,10 @@ long Aps5MacGetdents64(int descriptor, void* buffer, std::size_t bytes);
 // Linux mmap flag: map at exactly this address or fail, never replacing an existing mapping. Emulated by
 // mapping with the address as a hint and rejecting any other placement.
 #define MAP_FIXED_NOREPLACE 0x40000000
+// Anonymous memory is never backed by reserved swap here.
+#ifndef MAP_NORESERVE
+#define MAP_NORESERVE 0
+#endif
 void* Aps5MacMmap(void* address, std::size_t bytes, int protection, int flags, int descriptor, off_t offset);
 
 int Aps5MacMprotect(void* address, std::size_t bytes, int protection);
@@ -83,6 +87,22 @@ const char* Aps5MacProcSelfMaps(void);
 // Per-thread usage is not available through getrusage on macOS; process usage is reported instead.
 #ifndef RUSAGE_THREAD
 #define RUSAGE_THREAD RUSAGE_SELF
+// Linux names with a close equivalent here.
+#define CLOCK_REALTIME_COARSE CLOCK_REALTIME
+#define st_mtim st_mtimespec
+#define st_atim st_atimespec
+#define st_ctim st_ctimespec
+// No such states or modes: the flags are never reported and requesting them changes nothing.
+#define POLLRDHUP 0
+#define O_DIRECT 0
+#define O_PATH 0
+struct pollfd;
+struct timespec;
+int Aps5MacPpoll(struct pollfd* entries, unsigned int count, const struct timespec* timeout, const void* mask);
+#define ppoll Aps5MacPpoll
+#define fdatasync fsync
+#define ST_NOEXEC 0
+#define getdents64 Aps5MacGetdents64
 #endif
 
 // libc++ does not implement std::atomic<std::shared_ptr<T>> (C++20). A small lock per object gives the same
