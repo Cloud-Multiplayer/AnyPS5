@@ -69,8 +69,9 @@ static const ChunkTable& Chunks() {
 }
 
 static bool IsKnownChunk(uint16_t id) {
-    const auto& chunks = Chunks();
-    return !chunks.defined || chunks.ids.contains(id);
+    // Without chunk definitions only chunk 0 exists. Accepting every id instead never ends a title
+    // that probes ids upwards until one is refused (seen with an Unreal Engine 4 title).
+    return Chunks().ids.contains(id);
 }
 
 static int ValidateChunks(const uint16_t* chunk_ids, uint32_t number_of_entries) {

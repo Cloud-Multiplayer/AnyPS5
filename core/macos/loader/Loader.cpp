@@ -326,6 +326,17 @@ void InstallGuestFaultHandler() {
     action.sa_flags = SA_SIGINFO | SA_RESTART;
     sigemptyset(&action.sa_mask);
     if (sigaction(SIGSEGV, &action, &previousSegv) != 0 || sigaction(SIGBUS, &action, &previousBus) != 0) Fail("cannot install the guest fault handler");
+    // Illegal instructions and traps end the process too; they only get the report.
+    struct sigaction fatal {};
+    fatal.sa_sigaction = [](int signal, siginfo_t* info, void* context) {
+        const auto& state = static_cast<ucontext_t*>(context)->uc_mcontext->__ss;
+        ReportFatalFault(signal, info, state.__rip, state.__rsp, state.__rbp);
+        ::signal(signal, SIG_DFL);
+    };
+    fatal.sa_flags = SA_SIGINFO;
+    sigemptyset(&fatal.sa_mask);
+    sigaction(SIGILL, &fatal, nullptr);
+    sigaction(SIGTRAP, &fatal, nullptr);
 }
 
 Module* Load(const std::filesystem::path& path) {
