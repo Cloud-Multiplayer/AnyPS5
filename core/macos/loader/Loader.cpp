@@ -1,3 +1,5 @@
+#include <mach/mach_vm.h>
+#include <mach/mach.h>
 // In-process loader for relinker Linux ELF output on macOS (x86-64, runs under Rosetta on Apple Silicon).
 // It does what ld.so does on Linux: maps the executable and its bundled guest modules, applies relocations,
 // binds imports and transfers control to the entry stub. Guest code is not translated or emulated here.
@@ -305,6 +307,32 @@ void ReportFatalFault(int signal, const siginfo_t* info, std::uintptr_t rip, std
     }
 }
 
+// The general registers at the fault, and for each one that points at readable memory the first word
+// there and, read as a C++ object, the address in its vtable slot 0x90 (debug aid for guest asserts that
+// test objects through virtual calls).
+void ReportFaultRegisters(const x86_thread_state64_t& state) {
+    const std::pair<const char*, std::uint64_t> registers[] = {{"rax", state.__rax}, {"rbx", state.__rbx}, {"rcx", state.__rcx}, {"rdx", state.__rdx}, {"rsi", state.__rsi}, {"rdi", state.__rdi}, {"r8", state.__r8}, {"r9", state.__r9}, {"r10", state.__r10}, {"r11", state.__r11}, {"r12", state.__r12}, {"r13", state.__r13}, {"r14", state.__r14}, {"r15", state.__r15}};
+    const auto read = [](std::uint64_t address, std::uint64_t& value) {
+        mach_vm_size_t got = 0;
+        return address != 0 && mach_vm_read_overwrite(mach_task_self(), address, 8, reinterpret_cast<mach_vm_address_t>(&value), &got) == KERN_SUCCESS && got == 8;
+    };
+    char text[256];
+    for (const auto& [name, value] : registers) {
+        std::uint64_t first = 0, slot = 0;
+        int length = std::snprintf(text, sizeof(text), "aps5-run:   %s 0x%llx", name, static_cast<unsigned long long>(value));
+        if (read(value, first)) {
+            length += std::snprintf(text + length, sizeof(text) - length, " -> 0x%llx", static_cast<unsigned long long>(first));
+            if (const auto* module = GuestCodeAt(first); module != nullptr) length += std::snprintf(text + length, sizeof(text) - length, " (%s+0x%llx)", module->path.filename().c_str(), static_cast<unsigned long long>(first - reinterpret_cast<std::uintptr_t>(module->base)));
+            if (read(first + 0x90, slot)) {
+                const auto* module = GuestCodeAt(slot);
+                if (module != nullptr) length += std::snprintf(text + length, sizeof(text) - length, " slot90 %s+0x%llx", module->path.filename().c_str(), static_cast<unsigned long long>(slot - reinterpret_cast<std::uintptr_t>(module->base)));
+            }
+        }
+        text[length++] = '\n';
+        write(STDERR_FILENO, text, static_cast<std::size_t>(length));
+    }
+}
+
 void GuestFault(int signal, siginfo_t* info, void* context) {
     auto& state = static_cast<ucontext_t*>(context)->uc_mcontext->__ss;
     if (GuestCodeAt(state.__rip) != nullptr)
@@ -331,6 +359,7 @@ void InstallGuestFaultHandler() {
     fatal.sa_sigaction = [](int signal, siginfo_t* info, void* context) {
         const auto& state = static_cast<ucontext_t*>(context)->uc_mcontext->__ss;
         ReportFatalFault(signal, info, state.__rip, state.__rsp, state.__rbp);
+        ReportFaultRegisters(state);
         ::signal(signal, SIG_DFL);
     };
     fatal.sa_flags = SA_SIGINFO;

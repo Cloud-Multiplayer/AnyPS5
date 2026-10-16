@@ -272,6 +272,10 @@ struct VulkanDevice::State {
     bool tessellationShader = false;
     bool meshShader = false;
     bool fragmentShaderBarycentric = false;
+    // The device reads barycentric coordinates but not per-vertex attributes (MoltenVK: SPIRV-Cross rejects
+    // PerVertexKHR). Pixel programs then keep host interpolation and read their remaining raw I/J from the
+    // BaryCoordKHR built-ins.
+    bool barycentricCoordinates = false;
     bool geometryShader = false;
     bool sampleRateShading = false;
     bool shaderClipDistance = false;
@@ -1134,11 +1138,14 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly) :
             VkPhysicalDeviceDriverProperties driver{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
             VkPhysicalDeviceProperties2 driverProperties{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &driver};
             state->InstanceFunction<PFN_vkGetPhysicalDeviceProperties2>("vkGetPhysicalDeviceProperties2")(selected, &driverProperties);
-            state->fragmentShaderBarycentric = FragmentShaderBarycentricUsable(driver.driverID, state->fragmentShaderBarycentric);
+            const bool reported = state->fragmentShaderBarycentric;
+            state->fragmentShaderBarycentric = FragmentShaderBarycentricUsable(driver.driverID, reported);
+            state->barycentricCoordinates = reported && !state->fragmentShaderBarycentric && std::getenv("APS5_NO_BARYCENTRIC_COORDINATES") == nullptr;
         }
     }
     if (const auto* interpolation = std::getenv("APS5_FIXED_FUNCTION_INTERPOLATION"); interpolation && std::strcmp(interpolation, "1") == 0) {
         state->fragmentShaderBarycentric = false;
+        state->barycentricCoordinates = false;
         APS5_LOG_OUT("%s", "Fixed-function fragment interpolation selected; noncanonical I/J programs remain rejected");
     }
     VkPhysicalDeviceFragmentShaderInterlockFeaturesEXT interlockFeatures{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADER_INTERLOCK_FEATURES_EXT};
@@ -1164,7 +1171,7 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly) :
     }
     std::vector<const char*> deviceExtensions;
     if (window != nullptr) deviceExtensions.assign(presentationExtensions.begin(), presentationExtensions.end());
-    if (state->fragmentShaderBarycentric) {
+    if (state->fragmentShaderBarycentric || state->barycentricCoordinates) {
         deviceExtensions.push_back(VK_KHR_FRAGMENT_SHADER_BARYCENTRIC_EXTENSION_NAME);
         state->capabilities.push_back(spv::CapabilityFragmentBarycentricKHR);
         state->spirvExtensions.push_back("SPV_KHR_fragment_shader_barycentric");
@@ -1547,7 +1554,7 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly) :
         deviceInfo.pNext = &nonSeamlessCubeFeatures;
     }
     byteFeatures.pNext = const_cast<void*>(deviceInfo.pNext);
-    if (state->fragmentShaderBarycentric) {
+    if (state->fragmentShaderBarycentric || state->barycentricCoordinates) {
         barycentricFeatures.pNext = byteFeatures.pNext;
         byteFeatures.pNext = &barycentricFeatures;
     }
@@ -3086,6 +3093,7 @@ ShaderRecompiler::SpirvTarget VulkanDevice::buildTarget() const {
     const auto& limits = state->properties.limits;
     ShaderRecompiler::SpirvTarget target{VK_API_VERSION_1_1, state->meshShader ? 0x00010400u : 0x00010300u, state->subgroup.subgroupSize, ShaderRecompiler::BdaAbi::Version, state->capabilities, state->spirvExtensions, false, {limits.maxComputeWorkGroupSize[0], limits.maxComputeWorkGroupSize[1], limits.maxComputeWorkGroupSize[2]}, limits.maxComputeWorkGroupInvocations, limits.maxComputeSharedMemorySize, {}, {}};
     target.fragmentShaderBarycentricEnabled = state->fragmentShaderBarycentric;
+    target.barycentricCoordinates = state->barycentricCoordinates;
     target.nonConstantImageOffsets = state->maintenance8;
     target.narrowSubgroupClock = state->narrowSubgroupClock;
     target.float64DenormPreserve = state->float64DenormPreserve;
@@ -3159,7 +3167,7 @@ Graphics::Context VulkanDevice::buildContext() const {
         state->depthRangeUnrestricted,
         true,
         state->subgroup,
-        state->fragmentShaderBarycentric,
+        state->fragmentShaderBarycentric || state->barycentricCoordinates,
         state->samplerAnisotropy,
         state->textureCompressionBC,
         state->detiler.get(),

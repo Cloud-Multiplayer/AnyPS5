@@ -241,6 +241,9 @@ struct SpirvTarget {
     bool registrationModules = false;
     std::uint32_t registrationWordLimit = 200000u;
     bool vertexSubgroups = true;
+    // The BaryCoordKHR built-ins can be read although fragmentShaderBarycentricEnabled is off (no per-vertex
+    // attributes): host-interpolated programs may keep raw I/J reads.
+    bool barycentricCoordinates = false;
 };
 
 struct BindingLayout {

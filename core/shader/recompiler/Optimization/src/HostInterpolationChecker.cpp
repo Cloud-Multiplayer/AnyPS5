@@ -4,6 +4,8 @@
 #include "Optimization/DeadCodeEliminator.hpp"
 #include "Optimization/MaskedSelectEliminator.hpp"
 #include <array>
+#include <cstdio>
+#include <cstdlib>
 #include <vector>
 
 namespace ShaderRecompiler {
@@ -107,14 +109,22 @@ bool sharesSlots(const IrProgram& program, const ShaderPixelInputInfo& pixel) {
 
 }
 
-bool HostInterpolationChecker::Lower(IrProgram& program, const ShaderPixelInputInfo& pixel) const {
+bool HostInterpolationChecker::Lower(IrProgram& program, const ShaderPixelInputInfo& pixel, bool rawBarycentrics) const {
+    // Debug aid: APS5_TRACE_HOST_INTERPOLATION=1 says why a program keeps barycentric reads.
+    static const bool trace = std::getenv("APS5_TRACE_HOST_INTERPOLATION") != nullptr;
     std::vector<IrValue*> selects;
     for (const auto& block : program.Blocks()) {
         for (const IrValue* inst : block->Instructions()) {
-            if (!exact(*inst, program, pixel, selects)) return false;
+            if (!exact(*inst, program, pixel, selects)) {
+                if (trace) std::fprintf(stderr, "[host-interpolation] refused at %.*s\n", static_cast<int>(IrOpcodeName(inst->Opcode()).size()), IrOpcodeName(inst->Opcode()).data());
+                return false;
+            }
         }
     }
-    if (sharesSlots(program, pixel)) return false;
+    if (sharesSlots(program, pixel)) {
+        if (trace) std::fprintf(stderr, "[host-interpolation] refused: two interpolation modes share a slot\n");
+        return false;
+    }
     for (auto* select : selects) select->ReplaceAllUsesWith(select->Argument(2));
     for (const auto& block : program.Blocks()) {
         auto& instructions = block->Instructions();
@@ -133,7 +143,10 @@ bool HostInterpolationChecker::Lower(IrProgram& program, const ShaderPixelInputI
     if (MaskedSelectEliminator{}.Eliminate(program).removedSelects != 0u) DeadCodeEliminator{}.Eliminate(program);
     for (const auto& block : program.Blocks()) {
         for (const IrValue* inst : block->Instructions()) {
-            if (isBarycentric(*inst) || inst->Opcode() == IrOpcode::InterpolateHostP1) return false;
+            if ((isBarycentric(*inst) && !rawBarycentrics) || inst->Opcode() == IrOpcode::InterpolateHostP1) {
+                if (trace) std::fprintf(stderr, "[host-interpolation] refused: %.*s still live after lowering\n", static_cast<int>(IrOpcodeName(inst->Opcode()).size()), IrOpcodeName(inst->Opcode()).data());
+                return false;
+            }
         }
     }
     return true;

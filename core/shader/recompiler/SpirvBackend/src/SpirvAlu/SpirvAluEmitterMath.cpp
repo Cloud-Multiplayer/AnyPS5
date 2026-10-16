@@ -5,6 +5,7 @@
 #include <spirv/unified1/GLSL.std.450.h>
 #include <spirv/unified1/spirv.hpp>
 #include <algorithm>
+#include <cstdlib>
 #include <array>
 #include <initializer_list>
 #include <optional>
@@ -21,6 +22,10 @@ struct Pair {
 };
 
 std::uint32_t Exact(SpirvEmitterState& state, std::uint32_t result) {
+    // Experiment: APS5_PIXEL_CONTRACTION=1 leaves pixel-stage arithmetic contractible (MoltenVK turns each
+    // NoContraction operation into a call to an unoptimised helper).
+    static const bool contract = std::getenv("APS5_PIXEL_CONTRACTION") != nullptr;
+    if (contract && state.program.Resources().stage == IrShaderStage::Pixel) return result;
     state.module.AddAnnotation(spv::OpDecorate, result, spv::DecorationNoContraction);
     return result;
 }
