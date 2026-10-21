@@ -605,6 +605,7 @@ int main() {
         version40.pop_back();
         version40.pop_back();
         version40.pop_back();
+        version40.pop_back();
         version40[4] = 40u;
         const auto replay40 = serializer.Deserialize(EncodeBase64(version40));
         Require(!replay40.request.target.float32DenormPreserve && replay40.request.target.float32FlushToZero == !preserve);
@@ -677,6 +678,8 @@ int main() {
         request.target.float32FlushToZero = true;
         auto version35 = DecodeBase64(serializer.Serialize(request));
         version35.resize(version35.size() - sizeof(std::uint32_t));
+        version35.pop_back();
+        version35.pop_back();
         version35.pop_back();
         version35.pop_back();
         const auto stencilOperationValue = std::search(version35.begin(), version35.end(), pixel.sampleLocations.begin(), pixel.sampleLocations.begin() + 4) + pixel.sampleLocations.size();
@@ -787,6 +790,15 @@ int main() {
         bytes[4] = 43u;
         bytes.pop_back();
         Require(!serializer.Deserialize(EncodeBase64(bytes)).request.target.fusedExactArithmetic);
+    }
+
+    for (const bool spanned : {false, true}) {
+        for (const bool meshAsCompute : {false, true}) {
+            request.target.spannedWaves = spanned;
+            request.target.meshAsCompute = meshAsCompute;
+            const auto replay = serializer.Deserialize(serializer.Serialize(request));
+            Require(replay.request.target.spannedWaves == spanned && replay.request.target.meshAsCompute == meshAsCompute);
+        }
     }
 
     return 0;
