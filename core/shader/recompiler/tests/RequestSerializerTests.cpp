@@ -681,7 +681,6 @@ int main() {
         version35.pop_back();
         version35.pop_back();
         version35.pop_back();
-        version35.pop_back();
         const auto stencilOperationValue = std::search(version35.begin(), version35.end(), pixel.sampleLocations.begin(), pixel.sampleLocations.begin() + 4) + pixel.sampleLocations.size();
         const auto pixelTail = static_cast<std::ptrdiff_t>(1u + sizeof(pixel.sampleOrder));
         Require(version35.end() - stencilOperationValue > pixelTail && std::all_of(stencilOperationValue, stencilOperationValue + pixelTail, [](std::uint8_t value) { return value == 0u; }));
@@ -706,6 +705,7 @@ int main() {
     Require(pointReplay.request.context.vertex->pointSize == 4.0f && pointReplay.request.context.vertex->pointSizeMin == 0.5f && pointReplay.request.context.vertex->pointSizeMax == 8.0f);
     Require(serializer.Serialize(pointReplay.request) == pointEncoded);
     auto pointBytes = DecodeBase64(pointEncoded);
+    pointBytes.pop_back();
     pointBytes.pop_back();
     pointBytes.pop_back();
     bool pointRejected = false;
@@ -788,6 +788,7 @@ int main() {
         bytes[4] = 44u;
         Require(serializer.Deserialize(EncodeBase64(bytes)).request.target.fusedExactArithmetic == fused);
         bytes[4] = 43u;
+        bytes.pop_back();
         bytes.pop_back();
         Require(!serializer.Deserialize(EncodeBase64(bytes)).request.target.fusedExactArithmetic);
     }
