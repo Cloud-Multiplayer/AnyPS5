@@ -72,7 +72,7 @@ struct TlsIndex {
 };
 
 constexpr std::uint32_t PtLoad = 1, PtDynamic = 2, PtTls = 7;
-constexpr std::int64_t DtNeeded = 1, DtPltRelSz = 2, DtStrTab = 5, DtSymTab = 6, DtRela = 7, DtRelaSz = 8, DtInit = 12, DtJmpRel = 23;
+constexpr std::int64_t DtNeeded = 1, DtPltRelSz = 2, DtHash = 4, DtStrTab = 5, DtSymTab = 6, DtRela = 7, DtRelaSz = 8, DtInit = 12, DtJmpRel = 23;
 constexpr std::uint32_t R64 = 1, RGlobDat = 6, RJumpSlot = 7, RRelative = 8, RDtpMod64 = 16, RDtpOff64 = 17, RTpOff64 = 18;
 constexpr std::size_t ThreadControlBlockBytes = 0x1000;
 constexpr std::size_t GuestStackGuardSlot = 0x28;
@@ -80,6 +80,8 @@ constexpr std::size_t GuestStackGuardSlot = 0x28;
 struct Module {
     std::filesystem::path path;
     std::uint8_t* base = nullptr;
+    // The image occupies base + low up to base + span; low is zero except for a fixed-address executable.
+    std::size_t low = 0;
     std::size_t span = 0;
     std::vector<ProgramHeader> headers;
     std::uint64_t entry = 0;
@@ -316,7 +318,7 @@ void ReportFaultRegisters(const x86_thread_state64_t& state) {
         mach_vm_size_t got = 0;
         return address != 0 && mach_vm_read_overwrite(mach_task_self(), address, 8, reinterpret_cast<mach_vm_address_t>(&value), &got) == KERN_SUCCESS && got == 8;
     };
-    char text[256];
+    char text[384];
     for (const auto& [name, value] : registers) {
         std::uint64_t first = 0, slot = 0;
         int length = std::snprintf(text, sizeof(text), "aps5-run:   %s 0x%llx", name, static_cast<unsigned long long>(value));
@@ -328,6 +330,19 @@ void ReportFaultRegisters(const x86_thread_state64_t& state) {
                 if (module != nullptr) length += std::snprintf(text + length, sizeof(text) - length, " slot90 %s+0x%llx", module->path.filename().c_str(), static_cast<unsigned long long>(slot - reinterpret_cast<std::uintptr_t>(module->base)));
             }
         }
+        // A register that points at printable text (an assertion's message, a path): show the text.
+        char characters[96] = {};
+        mach_vm_size_t got = 0;
+        if (value != 0 && mach_vm_read_overwrite(mach_task_self(), value, sizeof(characters) - 1, reinterpret_cast<mach_vm_address_t>(characters), &got) == KERN_SUCCESS && got > 0) {
+            std::size_t printable = 0;
+            while (printable < got && characters[printable] != '\0' && (std::isprint(static_cast<unsigned char>(characters[printable])) || characters[printable] == '\n')) ++printable;
+            if (printable >= 6 && (printable == got || characters[printable] == '\0')) {
+                for (std::size_t i = 0; i < printable; ++i)
+                    if (characters[i] == '\n') characters[i] = ' ';
+                length += std::snprintf(text + length, sizeof(text) - length, " \"%.*s\"", static_cast<int>(printable), characters);
+            }
+        }
+        length = std::min<int>(length, static_cast<int>(sizeof(text)) - 2);
         text[length++] = '\n';
         write(STDERR_FILENO, text, static_cast<std::size_t>(length));
     }
@@ -391,8 +406,24 @@ Module* Load(const std::filesystem::path& path) {
             low = std::min(low, segment.vaddr & ~std::uint64_t{0xfff});
             high = std::max<std::uint64_t>(high, AlignUp(segment.vaddr + segment.memsz, 0x1000));
         }
-    if (low != 0) Fail("ELF is not position independent with a zero base: " + path.string());
+    constexpr std::uint16_t ElfExecutable = 2;
+    // The relinker places a Linux executable at a fixed base (--linux-fixed-base, 0x400000 by default; that one
+    // lies in macOS's page zero, so such a title is relinked with a base this process can map). Its addresses
+    // are absolute: it is mapped where it says, with a zero load bias.
+    const bool fixedAddress = header->type == ElfExecutable;
+    if (!fixedAddress && low != 0) Fail("ELF is not position independent with a zero base: " + path.string());
     module->span = high;
+    if (fixedAddress) {
+        auto* wanted = reinterpret_cast<std::uint8_t*>(low);
+        auto* reservation = static_cast<std::uint8_t*>(mmap(wanted, high - low, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0));
+        if (reservation != wanted) {
+            char text[160];
+            std::snprintf(text, sizeof(text), "cannot map the fixed-address executable at 0x%llx-0x%llx (relink it with --linux-fixed-base 0x100000000): ", static_cast<unsigned long long>(low), static_cast<unsigned long long>(high));
+            Fail(text + path.string());
+        }
+        module->base = nullptr;
+        module->low = low;
+    } else {
     // Guest code assumes the console's 16 KiB pages: the base must honour the segment alignment, which is
     // larger than the host page.
     std::uint64_t alignment = 0x1000;
@@ -403,6 +434,7 @@ Module* Load(const std::filesystem::path& path) {
     module->base = reinterpret_cast<std::uint8_t*>(AlignUp(reinterpret_cast<std::uintptr_t>(reservation), alignment));
     if (module->base != reservation) munmap(reservation, module->base - reservation);
     munmap(module->base + module->span, reservation + module->span + alignment - (module->base + module->span));
+    }
     for (const auto& segment : module->headers) {
         if (segment.type != PtLoad) continue;
         need(segment.offset, segment.filesz);
@@ -435,6 +467,9 @@ Module* Load(const std::filesystem::path& path) {
     if (module->Tag(DtRela) != 0) scan(DtRela, DtRelaSz);
     if (module->Tag(DtJmpRel) != 0) scan(DtJmpRel, DtPltRelSz);
     if (module->Tag(DtStrTab) > module->Tag(DtSymTab)) module->symbolCount = std::max<std::size_t>(module->symbolCount, (module->Tag(DtStrTab) - module->Tag(DtSymTab)) / sizeof(Symbol));
+    // The SysV hash table's chain count is the symbol count itself; an executable's exports can lie past every
+    // relocated symbol and after the string table.
+    if (module->Tag(DtHash) != 0) module->symbolCount = std::max<std::size_t>(module->symbolCount, reinterpret_cast<const std::uint32_t*>(module->base + module->Tag(DtHash))[1]);
     for (std::size_t i = 1; i < module->symbolCount; ++i)
         if (module->symbols[i].shndx != 0 && module->symbols[i].name != 0) module->exports.emplace(module->strings + module->symbols[i].name, module->symbols[i].value);
     if (module->tlsMemoryBytes != 0) {
@@ -626,7 +661,7 @@ __attribute__((visibility("default"))) int dladdr1(const void* address, Dl_info*
     static std::unordered_map<const Module*, LinkMap> maps;
     for (const auto& module : modules) {
         const auto* pointer = static_cast<const std::uint8_t*>(address);
-        if (pointer < module->base || pointer >= module->base + module->span) continue;
+        if (pointer < module->base + module->low || pointer >= module->base + module->span) continue;
         if (info != nullptr) *info = Dl_info{module->path.c_str(), module->base, nullptr, nullptr};
         if (extra != nullptr) {
             auto& map = maps[module.get()];
@@ -707,7 +742,7 @@ namespace {
         Dl_info info{};
         const Module* guest = nullptr;
         for (const auto& module : modules)
-            if (static_cast<std::uint8_t*>(frames[i]) >= module->base && static_cast<std::uint8_t*>(frames[i]) < module->base + module->span) guest = module.get();
+            if (static_cast<std::uint8_t*>(frames[i]) >= module->base + module->low && static_cast<std::uint8_t*>(frames[i]) < module->base + module->span) guest = module.get();
         if (guest != nullptr) std::fprintf(stderr, "  #%d guest %s+0x%tx\n", i, guest->path.filename().c_str(), static_cast<std::uint8_t*>(frames[i]) - guest->base);
         else if (dladdr(frames[i], &info) != 0 && info.dli_sname != nullptr) std::fprintf(stderr, "  #%d %s %s+0x%tx\n", i, std::filesystem::path(info.dli_fname).filename().c_str(), info.dli_sname, static_cast<char*>(frames[i]) - static_cast<char*>(info.dli_saddr));
         else std::fprintf(stderr, "  #%d %p\n", i, frames[i]);
@@ -762,7 +797,7 @@ void ProfileTrackThread(pthread_t thread, bool alive) {
 
 std::string ProfileSymbol(std::uintptr_t pc) {
     for (const auto& module : modules)
-        if (pc >= reinterpret_cast<std::uintptr_t>(module->base) && pc < reinterpret_cast<std::uintptr_t>(module->base) + module->span) {
+        if (pc >= reinterpret_cast<std::uintptr_t>(module->base) + module->low && pc < reinterpret_cast<std::uintptr_t>(module->base) + module->span) {
             char text[32];
             std::snprintf(text, sizeof(text), "+0x%zx", static_cast<std::size_t>((pc - reinterpret_cast<std::uintptr_t>(module->base)) & ~std::uintptr_t{0xfff}));
             return "guest " + module->path.filename().string() + text;
@@ -856,7 +891,7 @@ void* ProfileSampler(void* data) {
 std::string PreciseSymbol(std::uintptr_t pc) {
     char text[512];
     for (const auto& module : modules)
-        if (pc >= reinterpret_cast<std::uintptr_t>(module->base) && pc < reinterpret_cast<std::uintptr_t>(module->base) + module->span) {
+        if (pc >= reinterpret_cast<std::uintptr_t>(module->base) + module->low && pc < reinterpret_cast<std::uintptr_t>(module->base) + module->span) {
             std::snprintf(text, sizeof(text), "guest %s+0x%zx", module->path.filename().c_str(), static_cast<std::size_t>(pc - reinterpret_cast<std::uintptr_t>(module->base)));
             return text;
         }
