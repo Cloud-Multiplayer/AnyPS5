@@ -16,13 +16,13 @@ function(add_jpeg_decoder target runtimeTarget)
             set(jpeg_turbo_library "${jpeg_turbo_prefix}/lib/libturbojpeg.a")
         endif()
         file(MAKE_DIRECTORY "${jpeg_turbo_prefix}/include")
-        # The external build does not inherit the macOS target selection of this one.
-        set(jpeg_turbo_platform_args "")
+        set(jpeg_turbo_platform_args)
         if(APPLE)
             list(APPEND jpeg_turbo_platform_args
-                "-DCMAKE_OSX_ARCHITECTURES=${CMAKE_OSX_ARCHITECTURES}"
-                "-DCMAKE_OSX_SYSROOT=${CMAKE_OSX_SYSROOT}"
-                "-DCMAKE_OSX_DEPLOYMENT_TARGET=${CMAKE_OSX_DEPLOYMENT_TARGET}")
+                -DCMAKE_OSX_ARCHITECTURES=${CMAKE_OSX_ARCHITECTURES}
+                -DCMAKE_APPLE_SILICON_PROCESSOR=${CMAKE_APPLE_SILICON_PROCESSOR}
+                -DCMAKE_OSX_SYSROOT=${CMAKE_OSX_SYSROOT}
+                -DCMAKE_OSX_DEPLOYMENT_TARGET=${CMAKE_OSX_DEPLOYMENT_TARGET})
         endif()
         ExternalProject_Add(jpeg_turbo_external
             SOURCE_DIR "${PROJECT_SOURCE_DIR}/3rdparty/libjpeg-turbo"

@@ -1,3 +1,5 @@
+#include "prx/libc/include/SonyCrt.hpp"
+#include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/GuestTime.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include <array>
@@ -7,13 +9,6 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
-
-extern "C" {
-std::int64_t APS5_VABI libc_mktime_nid_postfix(GuestTm*);
-std::int64_t APS5_VABI mktime_nid_postfix(GuestTm*);
-GuestTm* APS5_VABI localtime_s_nid_postfix(const std::int64_t*, GuestTm*);
-void APS5_VABI tzset_nid_postfix();
-}
 
 using Converter = std::int64_t (APS5_VABI *)(GuestTm*);
 
@@ -61,35 +56,16 @@ static void CheckFailure(Converter convert) {
     const GuestTm original = input;
     Require(convert(&input) == -1, "mktime accepted an unrepresentable calendar");
     Require(Equal(input, original), "Failed mktime changed the guest calendar");
-#ifdef _WIN32
-    input = {};
-    input.tm_year = 69;
-    input.tm_mon = 11;
-    input.tm_mday = 31;
-    input.tm_hour = 23;
-    input.tm_min = 59;
-    input.tm_sec = 59;
-    input.tm_zone = "unchanged";
-    const GuestTm beforeEpoch = input;
-    Require(convert(&input) == -1, "Windows mktime accepted a time before the epoch");
-    Require(Equal(input, beforeEpoch), "Failed Windows mktime changed the guest calendar");
-#endif
 }
 
 static void CheckZone(const char* zone) {
-#ifdef _WIN32
-    Require(_putenv_s("TZ", zone) == 0, "Could not set the time zone");
-#else
-    Require(setenv("TZ", zone, 1) == 0, "Could not set the time zone");
-#endif
+    Require(setenv_nid_postfix("TZ", zone, 1) == 0, "Could not set the time zone");
     tzset_nid_postfix();
+
     constexpr std::array<Converter, 2> converters{libc_mktime_nid_postfix, mktime_nid_postfix};
     constexpr std::array<std::int64_t, 8> timers{-86401, -2, -1, 0, 1, 59, 60, 86400};
     for (auto convert : converters) {
         for (const auto timer : timers) {
-#ifdef _WIN32
-            if (timer < 0) continue;
-#endif
             CheckNormalization(convert, timer);
         }
         CheckFailure(convert);
@@ -99,7 +75,5 @@ static void CheckZone(const char* zone) {
 int main() {
     CheckZone("UTC0");
     CheckZone("UTC-2");
-#ifndef _WIN32
     CheckZone("UTC5");
-#endif
 }

@@ -1,3 +1,4 @@
+#include "prx/libSceVideoOut/include/Event.hpp"
 #include <algorithm>
 #include <chrono>
 #include <mutex>
@@ -159,6 +160,12 @@ int APS5_VABI sceVideoOutDeleteVblankEvent(KernelEqueue eq, int handle) try {
 
 int APS5_VABI sceVideoOutDeletePreVblankStartEvent(KernelEqueue eq, int handle) try {
     return deleteVideoOutEvent(handle, eq, VIDEO_OUT_EVENT_PRE_VBLANK_START);
+} catch (const ProcessShutdown&) {
+    LibcAwaitExit_nid_postfix();
+}
+
+int APS5_VABI sceVideoOutDeleteVrrActiveStatusEvent(KernelEqueue eq, int handle) try {
+    return deleteVideoOutEvent(handle, eq, VIDEO_OUT_EVENT_VRR_STATUS);
 } catch (const ProcessShutdown&) {
     LibcAwaitExit_nid_postfix();
 }

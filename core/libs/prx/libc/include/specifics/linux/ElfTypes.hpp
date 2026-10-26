@@ -1,6 +1,10 @@
 #ifndef PRX_LIBC_INCLUDE_SPECIFICS_LINUX_ELFTYPES_HPP
 #define PRX_LIBC_INCLUDE_SPECIFICS_LINUX_ELFTYPES_HPP
 
+#ifdef __linux__
+#include <link.h>
+#else
+
 #include <cstdint>
 #include <cstddef>
 
@@ -20,6 +24,12 @@ struct dl_phdr_info {
     const char* dlpi_name;
     const Elf64_Phdr* dlpi_phdr;
     std::uint16_t dlpi_phnum;
+#ifdef __APPLE__
+    unsigned long long dlpi_adds;
+    unsigned long long dlpi_subs;
+    std::size_t dlpi_tls_modid;
+    void* dlpi_tls_data;
+#endif
 };
 
 static constexpr std::uint32_t PT_LOAD = 1;
@@ -31,6 +41,8 @@ static constexpr std::uint32_t PF_W = 2;
 extern "C" int dl_iterate_phdr(int (*callback)(dl_phdr_info*, std::size_t, void*), void* data) __asm__("_dl_iterate_phdr_nid_no_patch");
 #else
 extern "C" int dl_iterate_phdr(int (*callback)(dl_phdr_info*, std::size_t, void*), void* data);
+#endif
+
 #endif
 
 #endif
