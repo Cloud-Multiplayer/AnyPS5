@@ -67,6 +67,9 @@ struct PreparedShaders : PreparedShaderState {
     std::condition_variable settled;
     std::exception_ptr failure;
     bool pending = false;
+    // While a background preparation has not started: runs it on the calling thread instead (a no-op once a
+    // pool thread took it). Set and cleared under `mutex`.
+    std::function<void()> claim;
 };
 
 struct RegisteredShaderState {

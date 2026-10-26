@@ -161,6 +161,13 @@ bool Install(int guest, const GuestSigaction& action) {
     const int native = NativeSignal(guest);
     if (!native) return true;
     const auto previous = handlers[guest].exchange(Delivered(action) ? reinterpret_cast<GuestHandler>(action.handler) : nullptr);
+#ifdef __APPLE__
+    // The write watch and the loader take memory and instruction faults themselves (a watched page faults on
+    // its first store, which macOS raises as SIGBUS); a guest disposition for them would replace those
+    // handlers, and a store to a watched page would then fault forever or go unrecorded. The guest's handler
+    // is recorded but not installed on the host.
+    if (native == SIGSEGV || native == SIGBUS || native == SIGILL) return true;
+#endif
     auto hostHandler = action.handler == 1 ? SIG_IGN : Delivered(action) ? Dispatch : SIG_DFL;
     if (std::signal(native, hostHandler) == SIG_ERR) {
         handlers[guest].store(previous);

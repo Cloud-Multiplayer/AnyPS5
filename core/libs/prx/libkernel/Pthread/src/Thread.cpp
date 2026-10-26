@@ -408,7 +408,15 @@ static void RunThread(std::unique_ptr<ThreadArgs> args) {
 #endif
     args.reset();
 #ifndef _WIN32
+#ifdef __APPLE__
+    // The guest's signal mask is emulated; on the host the fault signals the write watch relies on are never
+    // blocked, whatever the creating thread had.
+    sigset_t hostMask = signalMask;
+    for (const int fault : {SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGTRAP}) sigdelset(&hostMask, fault);
+    pthread_sigmask(SIG_SETMASK, &hostMask, nullptr);
+#else
     pthread_sigmask(SIG_SETMASK, &signalMask, nullptr);
+#endif
 #endif
     finishThread(self, entry(arg));
     CurrentGuestState().current = nullptr;
@@ -608,6 +616,13 @@ int APS5_VABI scePthreadCreate(Pthread* thread, const PthreadAttr* attr, Pthread
     if (created == 0) {
         sigset_t allSignals;
         sigfillset(&allSignals);
+#ifdef __APPLE__
+        // Fault signals stay deliverable: the write watch takes a store to one of its pages as SIGBUS or
+        // SIGSEGV. Blocked, Rosetta delivers the fault only once the mask is put back and the handler's return
+        // then restores this all-blocked mask, which leaves the thread (and every thread it creates later)
+        // with no fault delivery at all.
+        for (const int fault : {SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGTRAP}) sigdelset(&allSignals, fault);
+#endif
         pthread_sigmask(SIG_BLOCK, &allSignals, nullptr);
         created = pthread_create(&p->hostThread, &nativeAttr, StartNativeThread, native.get());
         pthread_sigmask(SIG_SETMASK, &creatorMask, nullptr);

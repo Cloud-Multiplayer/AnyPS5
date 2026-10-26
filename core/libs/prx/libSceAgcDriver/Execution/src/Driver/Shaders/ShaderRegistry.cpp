@@ -141,6 +141,14 @@ bool RawGraphicsDrawn() {
 namespace {
 
 void AwaitRegisteredPreparation(PreparedShaders& prepared, std::unique_lock<std::mutex>& lock) {
+    // A preparation still queued behind others is run here: a draw that needs it would otherwise wait for
+    // the whole queue (thousands of shaders at a title's start, longer than its render watchdog allows).
+    if (prepared.pending && prepared.claim) {
+        auto claim = prepared.claim;
+        lock.unlock();
+        claim();
+        lock.lock();
+    }
     prepared.settled.wait(lock, [&] { return !prepared.pending; });
     if (prepared.failure != nullptr) std::rethrow_exception(prepared.failure);
 }
@@ -843,7 +851,8 @@ bool AsyncRegistrationPrepare() {
 }
 
 void PrepareRegisteredInBackground(std::shared_ptr<const ShaderSnapshot> snapshot, std::shared_ptr<RegisteredPreparation> plan) {
-    SubmitRegistrationPreparation([snapshot = std::move(snapshot), plan = std::move(plan)] {
+    auto started = std::make_shared<std::atomic<bool>>(false);
+    auto job = std::make_shared<std::function<void()>>([snapshot, plan = std::move(plan)] {
         PerformanceContext timingContext(FrameTiming::Preparation());
         std::vector<PreparedShaders::Entry> entries;
         std::exception_ptr failure;
@@ -862,9 +871,18 @@ void PrepareRegisteredInBackground(std::shared_ptr<const ShaderSnapshot> snapsho
             if (failure == nullptr && !plan->abiKey.empty()) prepared.registeredAbis.push_back(std::move(plan->abiKey));
             prepared.failure = failure;
             prepared.pending = false;
+            prepared.claim = nullptr;
         }
         prepared.settled.notify_all();
     });
+    auto run = [started, job] {
+        if (!started->exchange(true)) (*job)();
+    };
+    {
+        std::lock_guard lock(snapshot->prepared->mutex);
+        if (snapshot->prepared->pending) snapshot->prepared->claim = run;
+    }
+    SubmitRegistrationPreparation(std::move(run));
 }
 
 }
@@ -1261,7 +1279,13 @@ void Driver::RegisterShader(const Shader* shader) {
         if (preparation != nullptr && (snapshot.type == 0 || snapshot.type == 1)) BuildRegisteredAbiKey(registered, *localDevice, preparation->abiKey);
         snapshot.prepared->pending = preparation != nullptr;
     } else {
-        snapshot.prepared->entries = PrepareRegistered(snapshot, *localDevice, registered, true, &snapshot.prepared->deferred);
+        try {
+            snapshot.prepared->entries = PrepareRegistered(snapshot, *localDevice, registered, true, &snapshot.prepared->deferred);
+        } catch (const std::exception& error) {
+            // As the background preparation does: the failure is kept and reported when the shader is used.
+            APS5_LOG_ERR("Shader 0x%llx could not be prepared at registration: %s", static_cast<unsigned long long>(snapshot.codeAddress), error.what());
+            snapshot.prepared->failure = std::current_exception();
+        }
         if ((snapshot.type == 0 || snapshot.type == 1) && !snapshot.prepared->entries.empty()) {
             std::vector<std::uint64_t> key;
             BuildRegisteredAbiKey(registered, *localDevice, key);
