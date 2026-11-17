@@ -360,6 +360,14 @@ static void FreeGuestStack(PthreadPrivate*) {}
 static void RetireGuestStack(PthreadPrivate*) {}
 #endif
 
+#ifdef __APPLE__
+extern "C" [[noreturn]] void APS5_VABI EnterGuestMainStack_nid_no_patch(void* arguments, void (APS5_VABI* entry)(void*)) {
+    if (entry == nullptr) throw std::invalid_argument("EnterGuestMainStack: null entry point");
+    reinterpret_cast<void (APS5_VABI*)(void*, void*)>(entry)(arguments, nullptr);
+    std::abort();
+}
+#endif
+
 #ifdef _WIN32
 static bool CommittedReadWrite(std::uintptr_t begin, std::uintptr_t end) {
     for (auto cursor = begin; cursor < end;) {
