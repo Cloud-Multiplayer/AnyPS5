@@ -8,9 +8,7 @@ namespace ShaderRecompiler {
 
 class HostInterpolationChecker {
 public:
-    // rawBarycentrics: the target reads the barycentric built-ins without per-vertex attributes, so I/J
-    // reads left after the interpolations are lowered may stay.
-    [[nodiscard]] bool Lower(IrProgram& program, const ShaderPixelInputInfo& pixel, bool rawBarycentrics = false) const;
+    [[nodiscard]] bool Lower(IrProgram& program, const ShaderPixelInputInfo& pixel, bool barycentricBuiltins, bool firstVertexFlat) const;
 };
 
 }

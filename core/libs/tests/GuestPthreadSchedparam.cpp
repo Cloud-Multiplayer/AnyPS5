@@ -86,6 +86,10 @@ static void* APS5_VABI Run(void*) {
     Require(PosixSet(GUEST_SCHED_FIFO, 700) == 0);
     RequireSched(GUEST_SCHED_FIFO, 700);
     Require(scePthreadSetschedparam(scePthreadSelf(), GUEST_SCHED_FIFO, nullptr) == SCE_KERNEL_ERROR_EINVAL);
+    Require(scePthreadSetschedparam(scePthreadSelf(), GUEST_SCHED_RR, reinterpret_cast<const KernelSchedParam*>(0x10)) == SCE_KERNEL_ERROR_EFAULT);
+    RequireSched(GUEST_SCHED_FIFO, 700);
+    Require(scePthreadGetschedparam(scePthreadSelf(), reinterpret_cast<int*>(0x10), &param) == SCE_KERNEL_ERROR_EFAULT);
+    Require(scePthreadGetschedparam(scePthreadSelf(), &policy, reinterpret_cast<KernelSchedParam*>(0x10)) == SCE_KERNEL_ERROR_EFAULT);
     return nullptr;
 }
 
@@ -180,7 +184,7 @@ static void* APS5_VABI Spawn(void*) {
 
 int main() {
     *__error_nid_postfix() = 1234;
-    Require(pthread_getprio_nid_postfix(nullptr) == -1 && *__error_nid_postfix() == GUEST_ESRCH);
+    Require(pthread_getprio_nid_postfix(nullptr) == -1 && *__error_nid_postfix() == GUEST_EINVAL);
     Require(pthread_getprio_nid_postfix(reinterpret_cast<Pthread>(std::uintptr_t{1})) == -1 && *__error_nid_postfix() == GUEST_ESRCH);
     Pthread thread = nullptr;
     Require(scePthreadCreate(&thread, nullptr, Run, nullptr, "schedparam") == SCE_OK);
@@ -188,6 +192,16 @@ int main() {
     Require(scePthreadJoin(thread, nullptr) == SCE_OK);
     *__error_nid_postfix() = 1234;
     Require(pthread_getprio_nid_postfix(retired) == -1 && *__error_nid_postfix() == GUEST_ESRCH);
+    *__error_nid_postfix() = 1234;
+    Require(pthread_setprio_nid_postfix(scePthreadSelf(), 100) == GUEST_EINVAL && *__error_nid_postfix() == GUEST_EINVAL);
+    *__error_nid_postfix() = 1234;
+    Require(pthread_setprio_nid_postfix(nullptr, 700) == GUEST_EINVAL && *__error_nid_postfix() == 1234);
+    Require(pthread_setprio_nid_postfix(retired, 700) == GUEST_ESRCH && *__error_nid_postfix() == 1234);
+    Require(pthread_setprio_nid_postfix(retired, 100) == GUEST_ESRCH && *__error_nid_postfix() == 1234);
+    Require(scePthreadSetprio(retired, 768) == SCE_KERNEL_ERROR_ESRCH && *__error_nid_postfix() == 1234);
+    Require(scePthreadSetprio(scePthreadSelf(), 100) == SCE_KERNEL_ERROR_EINVAL && *__error_nid_postfix() == GUEST_EINVAL);
+    *__error_nid_postfix() = 1234;
+    Require(pthread_setprio_nid_postfix(scePthreadSelf(), pthread_getprio_nid_postfix(scePthreadSelf())) == 0 && *__error_nid_postfix() == 1234);
     Require(CreatedPolicy(EXPLICIT_SCHED, GUEST_SCHED_RR) == GUEST_SCHED_RR);
     Require(CreatedPolicy(EXPLICIT_SCHED, GUEST_SCHED_FIFO) == GUEST_SCHED_FIFO);
     Require(CreatedPolicy(INHERIT_SCHED, GUEST_SCHED_RR) == GUEST_SCHED_FIFO);

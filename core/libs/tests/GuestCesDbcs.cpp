@@ -252,6 +252,7 @@ static void RequireEncoders(const Encoders& encoders, const void* profile, void*
         std::uint32_t read = 0;
         std::uint32_t written = 0;
         const int expected = sceCesUcs2StrToMbcsStr(context, &ucs2, 1, &read, bytes, sizeof(bytes), &written);
+        Require(expected == 0 ? read == 1 && written >= 1 && written <= 2 && bytes[written] == 0 : read == 0 && written == 0 && bytes[0] == 0);
         RequireEncode(encoders, profile, code, expected, bytes, written);
     }
     RequireEncode(encoders, profile, 0, 0, Bytes("\0"), 1);
@@ -322,8 +323,8 @@ int main() {
 
     Require(sceCesMbcsUcsContextInit(context, big5) == 0);
     RequireString(context, "\xA4\xA4\xA4\xE5", "\xE4\xB8\xAD\xE6\x96\x87");
-    RequireString(context, "\xF9\xF9\xA2\x7E\xA4\x51\xA4\xCA", "\xE2\x95\x90\xE2\x95\xAD\xE5\x8D\x81\xE5\x8D\x85");
-    RequireString(context, "\xF9\xE9\xF9\xEB\xF9\xEA\xA2\xA1\xA2\xA3\xA2\xA2", "\xE2\x95\x9E\xE2\x95\xA1\xE2\x95\xAA\xE2\x95\xAE\xE2\x95\xAF\xE2\x95\xB0");
+    RequireString(context, "\xA2\xA4\xA2\x7E\xA4\x51\xA4\xCA", "\xE2\x95\x90\xE2\x95\xAD\xE5\x8D\x81\xE5\x8D\x85");
+    RequireString(context, "\xA2\xA5\xA2\xA7\xA2\xA6\xA2\xA1\xA2\xA3\xA2\xA2", "\xE2\x95\x9E\xE2\x95\xA1\xE2\x95\xAA\xE2\x95\xAE\xE2\x95\xAF\xE2\x95\xB0");
     Require(Utf8ToMbcs(context, "\xEA\xB0\x80") == unassignedCode);
     Require(RoundTripMismatches(context) == 10);
 
@@ -362,11 +363,20 @@ int main() {
     Require(sceCesBig5ToUtf32(big5, Bytes("\xA4\xA4"), 1, nullptr, &wide) == srcBufferEnd);
     Require(sceCesBig5ToUtf32be(eucJp, Bytes("\xA4\xA4"), 2, nullptr, &wide) == invalidParameter);
     Require(sceCesBig5ToUtf32le(big5, Bytes("\xA4\xA4"), 2, nullptr, nullptr) == invalidDstBuffer);
+    Require(sceCesUhcToUtf16(uhc, ga, 2, nullptr, nullptr, 0, nullptr) == invalidDstBuffer);
+    Require(sceCesUhcToUtf16(uhc, ga, 2, &read, &unit, 0, &units) == dstBufferEnd);
+    Require(sceCesUhcToUtf32(uhc, ga, 2, nullptr, nullptr) == invalidDstBuffer);
+    Require(sceCesBig5ToUcs2(big5, Bytes("\xA4\xA4"), 2, nullptr, nullptr) == invalidDstBuffer);
+    Require(sceCesBig5ToUtf16(big5, Bytes("\xA4\xA4"), 2, nullptr, nullptr, 0, nullptr) == invalidDstBuffer);
+    Require(sceCesBig5ToUtf16(big5, Bytes("\xA4\xA4"), 2, &read, &unit, 0, &units) == dstBufferEnd);
 
     RequireEncode(eucKrEncoders, eucKr, 0x20AC, 0, Bytes("\xA2\xE6"), 2);
     RequireEncode(eucKrEncoders, eucKr, 0xB620, unassignedCode, nullptr, 0);
     RequireEncode(uhcEncoders, uhc, 0xB620, 0, Bytes("\x8C\x63"), 2);
-    RequireEncode(big5Encoders, big5, 0x2550, 0, Bytes("\xF9\xF9"), 2);
+    RequireEncode(big5Encoders, big5, 0x2550, 0, Bytes("\xA2\xA4"), 2);
+    RequireEncode(big5Encoders, big5, 0x255E, 0, Bytes("\xA2\xA5"), 2);
+    RequireEncode(big5Encoders, big5, 0x2561, 0, Bytes("\xA2\xA7"), 2);
+    RequireEncode(big5Encoders, big5, 0x256A, 0, Bytes("\xA2\xA6"), 2);
     RequireEncode(big5Encoders, big5, 0x5341, 0, Bytes("\xA4\x51"), 2);
     RequireEncode(big5Encoders, big5, 0xAC00, unassignedCode, nullptr, 0);
     RequireEncode(eucKrEncoders, uhc, 0xAC00, invalidParameter, nullptr, 0);
@@ -392,12 +402,47 @@ int main() {
     Require(sceCesUtf8ToEucKr(Bytes("\xEA\xB0\x80"), 2, &read, eucKr, out, 2, &size) == srcBufferEnd);
     Require(sceCesUtf8ToEucKr(Bytes("\xC0\x80"), 2, &read, eucKr, out, 2, &size) == illegalCode);
     Require(sceCesUtf8ToEucKr(Bytes("\xEA\xB0\x80"), 3, &read, eucKr, out, 1, &size) == dstBufferEnd);
+    const struct {
+        FromUtf8 convert;
+        const void* profile;
+    } utf8Encoders[] = {{sceCesUtf8ToEucKr, eucKr}, {sceCesUtf8ToUhc, uhc}, {sceCesUtf8ToBig5, big5}};
+    const struct {
+        const char* bytes;
+        std::uint32_t length;
+        int result;
+    } utf8Errors[] = {
+        {"\xC0\x80", 2, illegalCode},
+        {"\xED\xA0\x80", 3, illegalCode},
+        {"\xEA\xB0", 2, srcBufferEnd},
+        {"\xEA\x41\x80", 3, invalidEncode},
+        {"\x80", 1, invalidEncode},
+    };
+    for (const auto& encoder : utf8Encoders) {
+        for (const auto& error : utf8Errors) {
+            std::uint8_t output[] = {0x55, 0x55, 0x55, 0x55};
+            std::uint32_t consumed = 77;
+            std::uint32_t produced = 88;
+            Require(encoder.convert(Bytes(error.bytes), error.length, &consumed, encoder.profile, output + 1, 2, &produced) == error.result);
+            Require(consumed == 77 && produced == 88 && std::memcmp(output, "\x55\x55\x55\x55", 4) == 0);
+            Require(encoder.convert(Bytes(error.bytes), error.length, nullptr, encoder.profile, output + 1, 2, nullptr) == error.result);
+            Require(std::memcmp(output, "\x55\x55\x55\x55", 4) == 0);
+        }
+    }
     const std::uint16_t lowSurrogate[1] = {0xDC00};
     const std::uint16_t highSurrogate[2] = {0xD800, 0x0041};
     Require(sceCesUtf16ToUhc(lowSurrogate, 1, &read, uhc, out, 2, &size) == invalidEncode);
     Require(sceCesUtf16ToUhc(highSurrogate, 1, &read, uhc, out, 2, &size) == srcBufferEnd);
     Require(sceCesUtf16ToUhc(highSurrogate, 2, &read, uhc, out, 2, &size) == invalidEncode);
     Require(out[0] == 0x55 && out[1] == 0x55 && size == 0 && read == 77);
+
+    Require(sceCesUtf16beToEucKr(nullptr, 0, nullptr, uhc, nullptr, 0, nullptr) == invalidParameter);
+    Require(sceCesUtf16beToEucKr(nullptr, 0, nullptr, eucKr, nullptr, 0, nullptr) == invalidSrcBuffer);
+    Require(sceCesUtf16beToEucKr(&unit, 0, nullptr, eucKr, nullptr, 0, nullptr) == srcBufferEnd);
+    Require(sceCesUtf16beToEucKr(&unit, 1, nullptr, eucKr, nullptr, 0, nullptr) == invalidDstBuffer);
+    Require(sceCesUtf16leToUhc(nullptr, 0, nullptr, eucKr, nullptr, 0, nullptr) == invalidParameter);
+    Require(sceCesUtf16leToUhc(nullptr, 0, nullptr, uhc, nullptr, 0, nullptr) == invalidSrcBuffer);
+    Require(sceCesUtf16leToUhc(&unit, 0, nullptr, uhc, nullptr, 0, nullptr) == srcBufferEnd);
+    Require(sceCesUtf16leToUhc(&unit, 1, nullptr, uhc, nullptr, 0, nullptr) == invalidDstBuffer);
 
     std::memcpy(&unit, "\xAC\x00", 2);
     Require(sceCesUtf16beToEucKr(&unit, 1, &read, eucKr, out, 2, &size) == 0 && read == 1 && size == 2 && std::memcmp(out, "\xB0\xA1", 2) == 0);

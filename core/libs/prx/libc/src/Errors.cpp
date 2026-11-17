@@ -2,8 +2,12 @@
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/FileStream.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
+#include "prx/libc/include/General.hpp"
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <stdexcept>
+#include <string>
 
 namespace {
 // Guest FreeBSD errno numbering, not the host CRT's numbering.
@@ -43,43 +47,64 @@ constexpr const char* messages[] = {
     "Previous owner died"
 };
 static_assert(sizeof(messages) / sizeof(messages[0]) == 97);
-bool Known(int error) { return error >= 0 && error < 97; }
 bool NamedByStrerror(int error) { return error > 0 && error < 95; }
+
+constexpr struct {
+    int error;
+    const char* text;
+} extendedMessages[] = {
+    {107, "State not recoverable"}, {108, "Owner dead"}, {152, "File positioning error"},
+    {1040, "No message available"}, {1050, "No stream resources"}, {1051, "Not a stream"},
+    {1062, "Other"}, {1074, "Stream timeout"},
+};
+
+const char* ExtendedMessage(int error) {
+    for (const auto& entry : extendedMessages)
+        if (entry.error == error) return entry.text;
+    return nullptr;
+}
+
+void Describe(int error, char (&text)[128]) {
+    if (error == 0) std::snprintf(text, sizeof(text), "No error");
+    else if (NamedByStrerror(error)) std::snprintf(text, sizeof(text), "%s", messages[error]);
+    else if (const char* extended = ExtendedMessage(error)) std::snprintf(text, sizeof(text), "%s", extended);
+    else std::snprintf(text, sizeof(text), "error_code=0x%08x", static_cast<unsigned>(error));
+}
 }
 
 extern "C" {
 char* APS5_VABI strerror_nid_postfix(int error) {
     thread_local char buffer[128];
-    if (error == 0) std::snprintf(buffer, sizeof(buffer), "No error");
-    else if (NamedByStrerror(error)) std::snprintf(buffer, sizeof(buffer), "%s", messages[error]);
-    else std::snprintf(buffer, sizeof(buffer), "error_code=0x%08x", static_cast<unsigned>(error));
+    Describe(error, buffer);
     return buffer;
 }
 
 int APS5_VABI strerror_r_nid_postfix(int error, char* buffer, std::size_t length) {
+    if (length < 23) return 34;
+    if (!buffer) throw std::invalid_argument("strerror_r: a null buffer of 23 bytes or more, which the console writes through");
     const int saved = *__error_nid_postfix();
-    char temporary[128];
-    if (Known(error)) std::snprintf(temporary, sizeof(temporary), "%s", messages[error]);
-    else std::snprintf(temporary, sizeof(temporary), "Unknown error: %d", error);
-    const auto required = std::strlen(temporary) + 1;
-    int result = Known(error) ? 0 : 22;
-    if (Known(error) && (!buffer || length < required)) result = 34;
-    if (buffer && length) {
-        const auto count = required <= length ? required - 1 : length - 1;
-        std::memcpy(buffer, temporary, count);
-        buffer[count] = '\0';
-    }
+    char text[128];
+    Describe(error, text);
     *__error_nid_postfix() = saved;
-    return result;
+    const std::size_t used = std::min(std::strlen(text), length - 1);
+    bool written = GuestCopyOut_nid_no_patch(buffer, text, used);
+    constexpr char zeros[256] = {};
+    for (std::size_t offset = used; written && offset < length; offset += sizeof(zeros)) {
+        written = GuestCopyOut_nid_no_patch(buffer + offset, zeros, std::min(sizeof(zeros), length - offset));
+    }
+    if (!written) throw std::invalid_argument("strerror_r: an unwritable buffer, which the console writes through");
+    return 0;
 }
 
 void APS5_VABI perror_nid_postfix(const char* prefix) {
+    if (!_Stderr_nid_postfix.IsOpen()) return;
     const int saved = *__error_nid_postfix();
     char message[128];
     strerror_r_nid_postfix(saved, message, sizeof(message));
-
+    _Stderr_nid_postfix.Orientation(-1);
     auto* stream = GetNativeStream(&_Stderr_nid_postfix);
-    if (prefix && *prefix) std::fprintf(stream, "%s: %s\n", prefix, message);
+    std::string copied;
+    if (prefix && CopyGuestString_nid_no_patch(prefix, 65536, copied) == 0 && !copied.empty()) std::fprintf(stream, "%s: %s\n", copied.c_str(), message);
     else std::fprintf(stream, "%s\n", message);
     *__error_nid_postfix() = saved;
 }
