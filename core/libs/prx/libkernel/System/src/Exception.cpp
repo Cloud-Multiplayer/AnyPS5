@@ -1152,8 +1152,6 @@ void ToHost(const GuestMcontext& m, mcontext_t& host) {
 }
 #endif
 
-#endif
-
 void Deliver(int signum, siginfo_t*, void* context) {
     if (TimedWait::DeferDelivery(signum)) return;
     const auto handler = Handler(RaisedSignal);
